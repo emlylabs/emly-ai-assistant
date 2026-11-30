@@ -20,6 +20,7 @@ import mistune
 
 from config import (
     EMAIL_DELAY_IN_MINUTES,
+    EMAIL_SEND_DELAY_SECONDS,
     EMAIL_FROM,
     EMAIL_PASSWORD,
     EMAIL_PORT,
@@ -503,13 +504,17 @@ async def send_email_with_attachments(
 ) -> None:
     form_data_dict = form_data.dict() if hasattr(form_data, "dict") else form_data
 
-    message_count = len(
-        EMLYMessages.get_messages_v2(
+    # Only what the visitor typed counts: not the bot's replies, and not the
+    # "I have submitted the form" turns this app records for earlier forms.
+    message_count = sum(
+        1
+        for message in EMLYMessages.get_messages_v2(
             bot_id=bot_id, user_id=user.id, session_id=form_data.session_id
         )
+        if message.role == "user" and not is_form_submission(message.expanded_query)
     )
     log.info(
-        "Messages count is %s for user %s session %s", message_count, user.id, form_data.session_id
+        "Visitor messages count is %s for user %s session %s", message_count, user.id, form_data.session_id
     )
 
     # The job (and its arguments) is stored in the persistent APScheduler
@@ -527,10 +532,14 @@ async def send_email_with_attachments(
         bot_id,
     ]
     if message_count == 0:
-        scheduler.add_job(
-            send_scheduled_email,
-            run_date=datetime.now(TIMEZONE) + timedelta(minutes=EMAIL_DELAY_IN_MINUTES),
-            args=args,
-        )
+        delay = timedelta(minutes=EMAIL_DELAY_IN_MINUTES)
     else:
-        scheduler.add_job(send_scheduled_email, args=args)
+        # A few seconds, not "now": a job whose run time has passed by the
+        # time the job store has saved it is skipped as a misfire.
+        delay = timedelta(seconds=EMAIL_SEND_DELAY_SECONDS)
+    run_date = datetime.now(TIMEZONE) + delay
+    scheduler.add_job(send_scheduled_email, run_date=run_date, args=args)
+    log.info(
+        "Alert email scheduled for %s (%s after save) session %s",
+        run_date.strftime("%H:%M:%S"), delay, form_data.session_id,
+    )
