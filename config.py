@@ -156,7 +156,12 @@ EMAIL_PORT = int(os.getenv("EMAIL_PORT", 465))
 EMAIL_USER = os.getenv("EMAIL_USER", "resend")
 EMAIL_PASSWORD = os.getenv("EMAIL_PASSWORD", "")
 EMAIL_FROM = os.getenv("EMAIL_FROM")
+# Form alert emails. With no visitor message yet in the session the alert
+# waits EMAIL_DELAY_IN_MINUTES, so the chat that follows makes it into the
+# summary. Once the visitor has written at least one message it goes
+# EMAIL_SEND_DELAY_SECONDS after the job is saved.
 EMAIL_DELAY_IN_MINUTES =  int(os.getenv("EMAIL_DELAY_IN_MINUTES", 5))
+EMAIL_SEND_DELAY_SECONDS = int(os.getenv("EMAIL_SEND_DELAY_SECONDS", 10))
 PROCESS_POOL_SIZE = int(os.getenv("PROCESS_POOL_SIZE", 4))
 MAX_JOB_INSTANCES = int(os.getenv("MAX_JOB_INSTANCES", 4))
 
