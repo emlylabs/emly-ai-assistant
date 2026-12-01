@@ -47,7 +47,7 @@ ALLOWED = {
         "channels/auth/service_account_jwt.py": "Google OAuth token endpoint",
         "channels/dispatcher.py": "chat platforms",
         "channels/telegram.py": "Telegram Bot API",
-        "crm/http.py": "Zoho CRM and Salesforce",
+        "integrations/common/http.py": "Zoho CRM, Salesforce, Zendesk, Zoho Desk and Freshdesk",
         "services/auth/oidc.py": "the external OIDC identity provider",
     },
     "requests": {

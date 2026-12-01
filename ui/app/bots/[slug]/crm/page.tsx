@@ -2,8 +2,8 @@
 
 import { FormEvent, useEffect, useState } from "react";
 import { useBot } from "@/components/BotShell";
-import { parseServerDate } from "@/lib/aggregations";
 import { ApiError, CrmCatalog, CrmConnection, CrmProviderInfo, api } from "@/lib/api";
+import { ZOHO_AUTH_HOSTS, formatWhen } from "@/lib/integrations";
 
 const CRM_ERRORS: Record<string, string> = {
   denied: "The provider did not grant access. Start the connection again.",
@@ -12,17 +12,6 @@ const CRM_ERRORS: Record<string, string> = {
   state: "That connection attempt expired. Start it again.",
   missing: "Save a client id and client secret before connecting.",
 };
-
-const ZOHO_AUTH_HOSTS = new Set([
-  "accounts.zoho.com",
-  "accounts.zoho.eu",
-  "accounts.zoho.in",
-  "accounts.zoho.com.au",
-  "accounts.zoho.jp",
-  "accounts.zohocloud.ca",
-  "accounts.zoho.sa",
-  "accounts.zoho.com.cn",
-]);
 
 const SALESFORCE_AUTH_HOSTS = new Set(["login.salesforce.com", "test.salesforce.com"]);
 // A My Domain login host, as crm/providers.py allows it.
@@ -44,13 +33,6 @@ function draftFor(provider: CrmProviderInfo, row: CrmConnection | undefined, pre
     // Only a My Domain choice has a URL worth showing back.
     loginUrl: needsLoginUrl(provider, dataCenter) ? row?.login_url || prev?.loginUrl || "" : prev?.loginUrl || "",
   };
-}
-
-function formatWhen(iso: string | null): string {
-  if (!iso) return "";
-  const date = parseServerDate(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString();
 }
 
 function isAuthorizeUrl(provider: string, url: string): boolean {

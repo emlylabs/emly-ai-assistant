@@ -4,9 +4,10 @@ from __future__ import annotations
 import logging
 
 from crm.capture import looks_like_email
-from crm.contracts import CapturedLead, CrmError
+from crm.contracts import CapturedLead
 from crm.factory import CrmProviderFactory
 from crm.strategy import UpsertLeadStrategy
+from integrations.common.errors import IntegrationError
 from models.crm_connections import CrmConnections
 
 log = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ class LeadSyncFacade:
                     CrmConnections.mark_synced(row.id)
                 log.info("crm lead synced bot=%s provider=%s", bot_id, row.provider)
             except Exception as exc:
-                message = str(exc) if isinstance(exc, CrmError) else "lead sync failed"
+                message = str(exc) if isinstance(exc, IntegrationError) else "lead sync failed"
                 try:
                     CrmConnections.record_error(row.id, message)
                 except Exception:

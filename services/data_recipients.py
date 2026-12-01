@@ -144,6 +144,27 @@ def _crm_rows(bot_id: str) -> List[Dict[str, Any]]:
     return rows
 
 
+def _helpdesk_rows(bot_id: str) -> List[Dict[str, Any]]:
+    """Connected helpdesks. Tickets only go out from forms that pick one."""
+    from helpdesk.providers import DESCRIPTORS, connection_origin
+    from models.helpdesk_connections import HelpdeskConnection
+
+    rows = []
+    query = HelpdeskConnection.select().where(
+        (HelpdeskConnection.bot_id == bot_id) & (HelpdeskConnection.status.in_(("connected", "error")))
+    )
+    for conn in query:
+        info = DESCRIPTORS.get(conn.provider)
+        if info is None:
+            continue
+        try:
+            origin = connection_origin(conn)
+        except ValueError:
+            continue
+        rows.append(_row(info.name, host_of(origin) or origin, info.recipient_detail, scope="external"))
+    return rows
+
+
 def _alert_rows(cfg) -> List[Dict[str, Any]]:
     recipients = alert_recipients(cfg)
     if not recipients:
@@ -179,6 +200,7 @@ def for_bot(bot_id: str) -> List[Dict[str, Any]]:
             _embeddings_row(), _index_row()]
     rows += _channel_rows(bot_id)
     rows += _crm_rows(bot_id)
+    rows += _helpdesk_rows(bot_id)
     rows += _alert_rows(cfg)
     tracing = _tracing_row()
     if tracing:

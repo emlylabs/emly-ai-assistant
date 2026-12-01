@@ -87,6 +87,10 @@ class CrmConnectionsTable:
             (CrmConnection.bot_id == bot_id) & (CrmConnection.provider == provider)
         )
 
+    def get_row(self, connection_id: str) -> Optional[CrmConnection]:
+        """``TokenStore``: the row a token source refreshes."""
+        return CrmConnection.get_or_none(CrmConnection.id == connection_id)
+
     def list_for_bot(self, bot_id: str) -> list:
         # Rows for a CRM this app no longer supports (HubSpot) stay in the
         # table but are not listed or synced.

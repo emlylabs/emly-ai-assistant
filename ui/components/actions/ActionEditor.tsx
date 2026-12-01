@@ -15,7 +15,7 @@ import {
   generateTriggerCode,
   summarizeAction,
 } from "@/lib/actions";
-import type { CrmConnection } from "@/lib/api";
+import type { CrmConnection, HelpdeskConnection } from "@/lib/api";
 import FormFieldsEditor from "./FormFieldsEditor";
 
 // Plain-language editor for an existing Action.
@@ -38,6 +38,8 @@ type Props = {
   existingTriggerCodes: Iterable<string>;
   /** The bot's CRM connections; `null` while loading or unreadable. */
   crmConnections: CrmConnection[] | null;
+  /** The bot's helpdesk connections; `null` while loading or unreadable. */
+  helpdeskConnections: HelpdeskConnection[] | null;
   botSlug: string;
   writable: boolean;
   onChange: (next: Action) => void;
@@ -50,6 +52,7 @@ export default function ActionEditor({
   skillIds,
   existingTriggerCodes,
   crmConnections,
+  helpdeskConnections,
   botSlug,
   writable,
   onChange,
@@ -78,6 +81,7 @@ export default function ActionEditor({
       <BehaviorCard
         action={action}
         crmConnections={crmConnections}
+        helpdeskConnections={helpdeskConnections}
         botSlug={botSlug}
         writable={writable}
         onChange={onChange}
@@ -349,12 +353,14 @@ function TriggerCard({
 function BehaviorCard({
   action,
   crmConnections,
+  helpdeskConnections,
   botSlug,
   writable,
   onChange,
 }: {
   action: Action;
   crmConnections: CrmConnection[] | null;
+  helpdeskConnections: HelpdeskConnection[] | null;
   botSlug: string;
   writable: boolean;
   onChange: (next: Action) => void;
@@ -424,6 +430,13 @@ function BehaviorCard({
                 botSlug={botSlug}
                 writable={writable}
                 onChange={(crmProviders) => onChange({ ...action, crmProviders })}
+              />
+              <HelpdeskSubEditor
+                selected={action.helpdeskProviders ?? []}
+                connections={helpdeskConnections}
+                botSlug={botSlug}
+                writable={writable}
+                onChange={(helpdeskProviders) => onChange({ ...action, helpdeskProviders })}
               />
             </>
           )}
@@ -744,6 +757,88 @@ function CrmSubEditor({
                 </button>
               </>
             )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+const HELPDESK_NAMES: Record<string, string> = {
+  zendesk: "Zendesk",
+  freshdesk: "Freshdesk",
+  zoho_desk: "Zoho Desk",
+};
+
+// Which helpdesks this form opens a support ticket in. Opt-in: nothing is
+// ticked until the admin picks one, so a demo or newsletter form never
+// turns into a support ticket by accident.
+function HelpdeskSubEditor({
+  selected,
+  connections,
+  botSlug,
+  writable,
+  onChange,
+}: {
+  selected: string[];
+  connections: HelpdeskConnection[] | null;
+  botSlug: string;
+  writable: boolean;
+  onChange: (next: string[]) => void;
+}) {
+  const helpdeskPage = `/bots/${botSlug}/helpdesk`;
+  const rows = connections ?? [];
+  const ready = rows.filter((c) => c.ready).map((c) => c.provider);
+  // Picked earlier but not ready now: keep it listed so the admin sees why tickets stopped.
+  const shown = [
+    ...rows.map((c) => c.provider),
+    ...selected.filter((p) => !rows.some((c) => c.provider === p)),
+  ];
+
+  function toggle(provider: string, on: boolean) {
+    onChange(on ? [...selected.filter((p) => p !== provider), provider] : selected.filter((p) => p !== provider));
+  }
+
+  return (
+    <div className="field" style={{ marginTop: 12, marginBottom: 0 }}>
+      <label>Open a support ticket in</label>
+      {connections === null ? (
+        <div className="muted" style={{ fontSize: 12 }}>
+          Couldn&apos;t load this bot&apos;s helpdesk connections.
+        </div>
+      ) : shown.length === 0 ? (
+        <div className="muted" style={{ fontSize: 12 }}>
+          No helpdesk is set up. <a href={helpdeskPage}>Connect Zendesk, Freshdesk or Zoho Desk</a> to
+          open a ticket when this form is submitted.
+        </div>
+      ) : (
+        <>
+          <div style={{ display: "grid", gap: 6 }}>
+            {shown.map((provider) => (
+              <label
+                key={provider}
+                style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 400 }}
+              >
+                <input
+                  type="checkbox"
+                  checked={selected.includes(provider)}
+                  onChange={(e) => toggle(provider, e.target.checked)}
+                  disabled={!writable}
+                />
+                {HELPDESK_NAMES[provider] ?? provider}
+                {!ready.includes(provider) && (
+                  <span className="muted" style={{ fontSize: 11 }}>
+                    (not ready, so no ticket is opened)
+                  </span>
+                )}
+              </label>
+            ))}
+          </div>
+          <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>
+            {selected.length === 0
+              ? "This form doesn't open support tickets. "
+              : "Each submission with an email opens a ticket, or adds a private note to the visitor's open one. "}
+            The ticket includes the form fields and the recent conversation.
           </div>
         </>
       )}

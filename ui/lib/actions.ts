@@ -162,6 +162,10 @@ export type Action = {
    * `undefined` = every connected CRM; `[]` = none. */
   crmProviders?: string[];
 
+  /** Helpdesks this form opens a support ticket in (`trigger.helpdesk_providers`).
+   * Opt-in: `undefined` or `[]` = none. */
+  helpdeskProviders?: string[];
+
   // Shared advanced settings.
   confirmation?: ActionConfirmation;
   limits?: ActionLimits;
@@ -380,6 +384,13 @@ function buildTrigger(action: Action): Record<string, unknown> {
     base.crm_providers = [...action.crmProviders];
   } else {
     delete base.crm_providers;
+  }
+
+  // Helpdesk tickets. Opt-in, so an empty choice drops the key.
+  if (action.helpdeskProviders && action.helpdeskProviders.length > 0) {
+    base.helpdesk_providers = [...action.helpdeskProviders];
+  } else {
+    delete base.helpdesk_providers;
   }
 
   // Link / UTM
@@ -626,6 +637,7 @@ export function actionFromForm(item: LegacyFormItem): Action {
     "instances",
     "belongs_to",
     "crm_providers",
+    "helpdesk_providers",
   ]);
   const rawTrigger: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(item.trigger)) {
@@ -646,6 +658,9 @@ export function actionFromForm(item: LegacyFormItem): Action {
     crmProviders: Array.isArray(item.trigger.crm_providers)
       ? strArray(item.trigger.crm_providers)
       : str(item.trigger.crm_providers)?.split(",").map((s) => s.trim()).filter(Boolean),
+    helpdeskProviders: Array.isArray(item.trigger.helpdesk_providers)
+      ? strArray(item.trigger.helpdesk_providers)
+      : str(item.trigger.helpdesk_providers)?.split(",").map((s) => s.trim()).filter(Boolean),
     form: formCfg,
     alert: alertCfg,
     link: linkCfg,

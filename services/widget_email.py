@@ -139,7 +139,8 @@ def _render_transcript(messages) -> str:
     )
 
 
-def _build_conversation_url(bot_id: str, session_id: str) -> str:
+def build_conversation_url(bot_id: str, session_id: str) -> str:
+    """The admin console link to one conversation, or "" when the bot or session is unknown."""
     base = os.environ.get("PUBLIC_BASE_URL", "http://localhost:8080").rstrip("/")
     slug = None
     if bot_id:
@@ -375,7 +376,7 @@ def get_html_content_with_summarized_messages(
         user_details=user_details,
         messages=messages,
         summary_html=summary_html,
-        conversation_url=_build_conversation_url(bot_id, session_id or ""),
+        conversation_url=build_conversation_url(bot_id, session_id or ""),
         form_title=form_title,
         request_date=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     )
@@ -423,7 +424,7 @@ def send_scheduled_email(
         bot = Bots.get_by_id(bot_id) if bot_id else None
         content = _render_link_only_email_html(
             bot_name=bot.name if bot else "your bot",
-            conversation_url=_build_conversation_url(bot_id, session_id or ""),
+            conversation_url=build_conversation_url(bot_id, session_id or ""),
             form_title=form_title or "",
             request_date=request_date,
         )
