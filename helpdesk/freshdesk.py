@@ -14,6 +14,8 @@ from helpdesk.contracts import (
     ExistingTicket,
     HelpdeskProvider,
     SupportRequest,
+    TicketPriority,
+    TicketStatus,
     require_ticket_id,
 )
 from helpdesk.formatting import as_html
@@ -22,8 +24,11 @@ from integrations.common.http import read_json
 
 # Ticket status: 2 Open, 3 Pending, 4 Resolved, 5 Closed. Custom statuses are > 5 and count as open.
 STATUS_OPEN = 2
+STATUS_CLOSED = 5
 _DONE = {4, 5}
+_STATUS = {TicketStatus.OPEN: STATUS_OPEN, TicketStatus.CLOSED: STATUS_CLOSED}
 PRIORITY_LOW = 1
+_PRIORITY = {TicketPriority.LOW: 1, TicketPriority.NORMAL: 2, TicketPriority.HIGH: 3, TicketPriority.URGENT: 4}
 SOURCE_CHAT = 7
 
 
@@ -61,13 +66,20 @@ class FreshdeskAdapter(BaseHelpdeskAdapter, HelpdeskProvider, ConnectionVerifier
             return None
         return ExistingTicket(id=ticket_id, status=str(status))
 
-    async def create_ticket(self, request: SupportRequest, subject: str, body: str) -> str:
+    async def create_ticket(
+        self,
+        request: SupportRequest,
+        subject: str,
+        body: str,
+        status: TicketStatus = TicketStatus.OPEN,
+        priority: TicketPriority | None = None,
+    ) -> str:
         payload = {
             "email": request.email[:254],
             "subject": subject,
             "description": as_html(body),
-            "status": STATUS_OPEN,
-            "priority": PRIORITY_LOW,
+            "status": _STATUS[status],
+            "priority": _PRIORITY[priority] if priority is not None else PRIORITY_LOW,
             "source": SOURCE_CHAT,
             "tags": [TICKET_TAG],
         }
@@ -83,6 +95,10 @@ class FreshdeskAdapter(BaseHelpdeskAdapter, HelpdeskProvider, ConnectionVerifier
             f"/tickets/{ticket_id}/notes",
             json_body={"body": as_html(body), "private": True},
         )
+
+    async def set_status(self, ticket: ExistingTicket, status: TicketStatus) -> None:
+        ticket_id = require_ticket_id(ticket.id)
+        await self._request("PUT", f"/tickets/{ticket_id}", json_body={"status": _STATUS[status]})
 
     async def verify(self) -> None:
         await self._request("GET", "/agents/me")

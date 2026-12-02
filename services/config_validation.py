@@ -313,8 +313,13 @@ def _run_config_rules(config: Dict[str, Any], ctx: ValidationContext) -> List[Is
         ))
 
     seen_topic_names: set[str] = set()
+    ticket_skills: List[str] = []
     for name in topic_names:
         t = _as_obj(topics.get(name))
+        # Support-ticket skill: replies come from its settings, not a prompt.
+        ticket = t.get("ticket") if isinstance(t.get("ticket"), dict) else None
+        if ticket is not None:
+            ticket_skills.append(name)
         requires_rag = bool(t.get("requires_rag"))
         skip_slot_filling = bool(t.get("skip_slot_filling"))
         slots = t.get("slots") if isinstance(t.get("slots"), list) else []
@@ -322,7 +327,7 @@ def _run_config_rules(config: Dict[str, Any], ctx: ValidationContext) -> List[Is
         llm_response = _as_str(prompts.get("llm_response")).strip()
 
         # R1 — empty prompt
-        if not llm_response:
+        if not llm_response and ticket is None:
             issues.append(Issue(
                 severity="error",
                 key=f"R1_empty_prompt_{name}",
@@ -353,7 +358,7 @@ def _run_config_rules(config: Dict[str, Any], ctx: ValidationContext) -> List[Is
             ))
 
         # R4 — collects fields but prompt missing {filled_slots}
-        if slots and llm_response and "{filled_slots}" not in llm_response:
+        if slots and llm_response and "{filled_slots}" not in llm_response and ticket is None:
             issues.append(Issue(
                 severity="warning",
                 key=f"R4_no_filled_slots_{name}",
@@ -381,6 +386,35 @@ def _run_config_rules(config: Dict[str, Any], ctx: ValidationContext) -> List[Is
                 message=f'Two skills share the name "{name}". The router will only see one.',
             ))
         seen_topic_names.add(name)
+
+        if ticket is not None:
+            providers = ticket.get("helpdesk_providers")
+            # R14 — ticket skill with no helpdesk picked
+            if not isinstance(providers, list) or not providers:
+                issues.append(Issue(
+                    severity="warning",
+                    key=f"R14_ticket_no_helpdesk_{name}",
+                    section="topics",
+                    message=f'Skill "{name}" creates support tickets but no helpdesk is picked, so none will be created.',
+                ))
+            # R16 — fallback requester isn't an email
+            fallback = _as_str(ticket.get("fallback_email")).strip()
+            if fallback and not _EMAIL_RE.match(fallback):
+                issues.append(Issue(
+                    severity="error",
+                    key=f"R16_ticket_bad_fallback_{name}",
+                    section="topics",
+                    message=f'Skill "{name}": the fallback email "{fallback}" isn\'t a valid email address.',
+                ))
+
+    # R15 — more than one support-ticket skill
+    if len(ticket_skills) > 1:
+        issues.append(Issue(
+            severity="error",
+            key="R15_multiple_ticket_skills",
+            section="topics",
+            message="Only one skill can create support tickets: " + ", ".join(f'"{n}"' for n in ticket_skills) + ".",
+        ))
 
     # Action-level checks (R5, R6, R7, R10b, R11)
     actions = _walk_actions(config.get("c_forms_selected"))

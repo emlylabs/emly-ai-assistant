@@ -170,6 +170,12 @@ def normalize_subdomain(value: str, suffix: str) -> str:
 
 # --- descriptors ---------------------------------------------------------
 
+RECIPIENT_DETAIL = (
+    "When a linked form is submitted, the visitor's name, email, phone, the form fields and recent "
+    "conversation are sent as a ticket. When a visitor accepts a ticket from the support-ticket skill, "
+    "an AI-written summary of the conversation, their email and (unless turned off) the transcript are sent."
+)
+
 _ZENDESK = ProviderDescriptor(
     id=ZENDESK,
     name="Zendesk",
@@ -194,7 +200,7 @@ _ZENDESK = ProviderDescriptor(
         "Each submission opens a ticket for the visitor, tagged 'emly', with the form fields, recent conversation and a link back to it. A new submission while that ticket is open adds a private note instead.",
     ),
     origin_of=lambda row: zendesk_origin(row.subdomain),
-    recipient_detail="When a linked form is submitted, the visitor's name, email, phone, the form fields and recent conversation are sent as a ticket.",
+    recipient_detail=RECIPIENT_DETAIL,
 )
 
 _FRESHDESK = ProviderDescriptor(
@@ -217,7 +223,7 @@ _FRESHDESK = ProviderDescriptor(
         "Each submission opens an Open ticket for the visitor, tagged 'emly', with source Chat. A new submission while that ticket is still Open or Pending adds a private note instead.",
     ),
     origin_of=lambda row: freshdesk_origin(row.subdomain),
-    recipient_detail="When a linked form is submitted, the visitor's name, email, phone, the form fields and recent conversation are sent as a ticket.",
+    recipient_detail=RECIPIENT_DETAIL,
 )
 
 _ZOHO_DESK = ProviderDescriptor(
@@ -244,7 +250,7 @@ _ZOHO_DESK = ProviderDescriptor(
         "On each form that should open tickets, choose Zoho Desk under Helpdesk.",
     ),
     origin_of=lambda row: zoho_desk_origin(row.data_center),
-    recipient_detail="When a linked form is submitted, the visitor's name, email, phone, the form fields and recent conversation are sent as a ticket.",
+    recipient_detail=RECIPIENT_DETAIL,
 )
 
 DESCRIPTORS: dict[str, ProviderDescriptor] = {d.id: d for d in (_ZENDESK, _FRESHDESK, _ZOHO_DESK)}

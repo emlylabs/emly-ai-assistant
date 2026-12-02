@@ -8,6 +8,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
 from typing import Optional
 
 from integrations.common.errors import IntegrationAuthError, IntegrationError
@@ -19,6 +20,26 @@ class HelpdeskError(IntegrationError):
 
 class HelpdeskAuthError(HelpdeskError, IntegrationAuthError):
     """Credentials were refused or a token could not be refreshed. No secret in the message."""
+
+
+class TicketStatus(str, Enum):
+    """Where a ticket starts. Each adapter maps it to its vendor's value."""
+
+    OPEN = "open"
+    CLOSED = "closed"  # the customer's issue was solved in the chat
+
+
+class TicketPriority(str, Enum):
+    LOW = "low"
+    NORMAL = "normal"
+    HIGH = "high"
+    URGENT = "urgent"
+
+    @classmethod
+    def parse(cls, value: object) -> "TicketPriority":
+        text = str(value or "").strip().lower()
+        aliases = {"medium": cls.NORMAL, "normal": cls.NORMAL, "low": cls.LOW, "high": cls.HIGH, "urgent": cls.URGENT}
+        return aliases.get(text, cls.NORMAL)
 
 
 @dataclass(frozen=True)
@@ -38,6 +59,16 @@ class SupportRequest:
 
 
 @dataclass(frozen=True)
+class TicketDraft:
+    """A ticket written from a conversation: what to file and in which state."""
+
+    subject: str
+    body: str
+    status: TicketStatus = TicketStatus.OPEN
+    priority: Optional[TicketPriority] = None
+
+
+@dataclass(frozen=True)
 class ExistingTicket:
     """A ticket the helpdesk still has open."""
 
@@ -53,12 +84,23 @@ class HelpdeskProvider(ABC):
         """The ticket when it still exists and is not solved or closed, else ``None``."""
 
     @abstractmethod
-    async def create_ticket(self, request: SupportRequest, subject: str, body: str) -> str:
-        """Open a ticket for the requester and return its id."""
+    async def create_ticket(
+        self,
+        request: SupportRequest,
+        subject: str,
+        body: str,
+        status: TicketStatus = TicketStatus.OPEN,
+        priority: Optional[TicketPriority] = None,
+    ) -> str:
+        """Create a ticket for the requester in ``status`` and return its id."""
 
     @abstractmethod
     async def add_note(self, ticket: ExistingTicket, body: str) -> None:
         """Add ``body`` to the ticket as a private (agent-only) note."""
+
+    @abstractmethod
+    async def set_status(self, ticket: ExistingTicket, status: TicketStatus) -> None:
+        """Move an existing ticket to ``status``."""
 
 
 class ConnectionVerifier(ABC):

@@ -1578,6 +1578,42 @@ def bot_get_api_key_status(
     }
 
 
+class ListModelsPayload(BaseModel):
+    # The endpoint in the editor, saved or not. Blank uses the live one.
+    api_endpoint: Optional[str] = Field(default=None, max_length=2048)
+    # A key typed but not yet saved. Blank uses the saved key, but only
+    # against the endpoint it is saved for (see services.llm_models.pick_key).
+    api_key: Optional[str] = Field(default=None, max_length=4096)
+
+
+@router.post("/bots/{slug}/llm/models")
+def bot_list_llm_models(
+    slug: str,
+    payload: ListModelsPayload,
+    admin: AdminUserModel = Depends(get_admin),
+):
+    """Models the endpoint offers (``GET {endpoint}/models``), for the model picker.
+
+    Writers only: it uses the bot's API key. Read-only on our side, so not
+    audited; the provider sees one ``/models`` request.
+    """
+    from services import llm_models, llm_settings
+
+    bot = _resolve_bot(slug)
+    _require_writer(admin, bot.id)
+    saved = llm_settings.resolve(bot.id)
+    try:
+        endpoint = llm_models.check_endpoint((payload.api_endpoint or "").strip() or (saved.endpoint or ""))
+        key = llm_models.pick_key(endpoint, payload.api_key, saved.endpoint, saved.api_key)
+        models = llm_models.fetch_models(endpoint, key)
+    except llm_models.ModelListError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from None
+    return {
+        "endpoint_host": llm_settings.endpoint_host(endpoint),
+        "models": [m.to_public() for m in models],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Config history — snapshots are written on every save (see bot_put_config).
 # The list endpoint feeds the per-bot "History" tab; restore promotes an

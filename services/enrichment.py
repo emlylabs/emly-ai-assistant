@@ -23,7 +23,6 @@ per message, while the UI said one per conversation). Now:
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import os
@@ -32,6 +31,8 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
+
+from services.llm_json import parse_json_object
 
 log = logging.getLogger(__name__)
 
@@ -191,48 +192,17 @@ The user's messages, oldest first:
 _LLM_CACHE: Dict[str, Tuple[str, Any]] = {}
 
 
-def _fingerprint(settings) -> str:
-    key_hash = hashlib.sha256((settings.api_key or "").encode()).hexdigest()
-    return "\x1f".join((settings.model or "", settings.endpoint or "", key_hash))
-
-
 def _build_llm_for_bot(bot_id: str):
-    """A ChatOpenAI client for the bot's current LLM settings.
+    """A ChatOpenAI client for the bot's current LLM settings, or None.
 
     We don't reuse the agent's per-bot runtime because that's keyed by
     `(bot, user, session)` and may TTL out under conversation load. The
-    settings are resolved on every call (one row read and a decrypt,
-    small next to the model call); the client is reused while they stay
-    the same.
+    shared builder re-resolves the settings on every call and reuses the
+    client in ``_LLM_CACHE`` while they stay the same.
     """
-    try:
-        from langchain_openai import ChatOpenAI
+    from services import llm_settings
 
-        from models.bots import Bots
-        from services import llm_settings
-
-        bot = Bots.get_by_id(bot_id)
-        if bot is None:
-            _LLM_CACHE.pop(bot_id, None)
-            return None
-        llm_cfg = (bot.config_json or {}).get("llm")
-        settings = llm_settings.resolve(bot_id, llm_cfg if isinstance(llm_cfg, dict) else {})
-        if settings.missing:
-            # Not cached: the admin may finish setting the bot up later.
-            _LLM_CACHE.pop(bot_id, None)
-            log.debug("enrichment: LLM not configured for bot=%s (missing %s)", bot_id, settings.missing)
-            return None
-        fp = _fingerprint(settings)
-        cached = _LLM_CACHE.get(bot_id)
-        if cached is not None and cached[0] == fp:
-            return cached[1]
-        kwargs: Dict[str, Any] = {**settings.chat_kwargs(), "temperature": 0.0, "timeout": 20, "max_retries": 1}
-        llm = ChatOpenAI(**kwargs)
-        _LLM_CACHE[bot_id] = (fp, llm)
-        return llm
-    except Exception:
-        log.debug("enrichment: failed to construct LLM for bot=%s", bot_id, exc_info=True)
-        return None
+    return llm_settings.cached_chat_llm(bot_id, _LLM_CACHE, temperature=0.0, timeout=20, max_retries=1)
 
 
 def _classify_one(job: _EnrichmentJob) -> Optional[Dict[str, Any]]:
@@ -259,26 +229,8 @@ def _classify_one(job: _EnrichmentJob) -> Optional[Dict[str, Any]]:
     return parsed
 
 
-def _parse_classifier_json(content: str) -> Optional[Dict[str, Any]]:
-    """Tolerant JSON parser — strips ``` fences and trailing prose."""
-    if not content:
-        return None
-    text = content.strip()
-    # Some models wrap output in ```json fences despite our instruction.
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.lower().startswith("json"):
-            text = text[4:]
-    # Trim to the first { ... } block.
-    start = text.find("{")
-    end = text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    blob = text[start : end + 1]
-    try:
-        return json.loads(blob)
-    except Exception:
-        return None
+# Tolerant JSON parsing (``` fences, prose around the object) is shared.
+_parse_classifier_json = parse_json_object
 
 
 def _apply_result(job: _EnrichmentJob, result: Dict[str, Any]) -> None:

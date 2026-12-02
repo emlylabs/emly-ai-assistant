@@ -39,11 +39,18 @@ def ticket_body(request: SupportRequest) -> str:
     turns = request.transcript[-TRANSCRIPT_TURNS:]
     if turns:
         lines += ["", f"Recent conversation (last {len(turns)} messages):"]
-        for role, text in turns:
-            speaker = "Visitor" if role == "user" else "Assistant"
-            lines.append(f"{speaker}: {(text or '').strip()[:_TURN_LIMIT]}")
+        lines += transcript_lines(turns)
     # Keep the head: who and what they asked matter more than the oldest turns.
     return "\n".join(lines)[:BODY_LIMIT]
+
+
+def transcript_lines(turns) -> list[str]:
+    """``Visitor: …`` / ``Assistant: …`` lines, each capped."""
+    out = []
+    for role, text in turns:
+        speaker = "Visitor" if role == "user" else "Assistant"
+        out.append(f"{speaker}: {(text or '').strip()[:_TURN_LIMIT]}")
+    return out
 
 
 def as_html(text: str) -> str:

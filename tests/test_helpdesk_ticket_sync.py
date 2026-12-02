@@ -134,7 +134,10 @@ class FakeZendesk(FakeDesk):
         if match and request.method == "GET":
             return httpx.Response(200, json={"ticket": {"id": int(match.group(1)), **self.tickets[match.group(1)]}})
         if match and request.method == "PUT":
-            self.notes.setdefault(match.group(1), []).append(body["ticket"]["comment"])
+            fields = dict(body["ticket"])
+            if "comment" in fields:
+                self.notes.setdefault(match.group(1), []).append(fields.pop("comment"))
+            self.tickets[match.group(1)].update(fields)
             return httpx.Response(200, json={"ticket": {"id": int(match.group(1))}})
         if path == "/api/v2/users/me.json":
             return httpx.Response(200, json={"user": {"id": 7, "role": "admin"}})
@@ -156,6 +159,9 @@ class FakeFreshdesk(FakeDesk):
         if match and match.group(2) and request.method == "POST":
             self.notes.setdefault(match.group(1), []).append(body)
             return httpx.Response(201, json={"id": 9})
+        if match and not match.group(2) and request.method == "PUT":
+            self.tickets[match.group(1)].update(body)
+            return httpx.Response(200, json={"id": int(match.group(1))})
         if match and request.method == "GET":
             return httpx.Response(200, json={"id": int(match.group(1)), **self.tickets[match.group(1)]})
         if path == "/api/v2/agents/me":
@@ -185,6 +191,11 @@ class FakeZohoDesk(FakeDesk):
         if match and match.group(2) == "/comments":
             self.notes.setdefault(match.group(1), []).append(body)
             return httpx.Response(200, json={"id": "5"})
+        if match and not match.group(2) and request.method == "PATCH":
+            self.tickets[match.group(1)].update(body)
+            if body.get("status") == "Closed":
+                self.tickets[match.group(1)]["statusType"] = "Closed"
+            return httpx.Response(200, json={"id": match.group(1)})
         if match and match.group(2) == "/associateTag":
             self.tags[match.group(1)] = body["tags"]
             return httpx.Response(200, json={"data": []})

@@ -239,9 +239,11 @@ export default function BotHelpdeskPage() {
         <div>
           <h1>Helpdesk</h1>
           <p className="muted" style={{ margin: "4px 0 0" }}>
-            Connect Zendesk, Freshdesk or Zoho Desk. Then, on each form that should open a support
-            ticket, pick the helpdesk under the form&apos;s settings. A visitor who submits again while
-            their ticket is still open gets a private note on that ticket instead of a new one.
+            Connect Zendesk, Freshdesk or Zoho Desk. Tickets are created two ways: a form you link to a
+            helpdesk (in the form&apos;s settings), or a <strong>Create support ticket</strong> skill (Config →
+            Skills), where the bot offers a ticket in chat and, if the visitor agrees, files an AI-written
+            summary of the conversation, Closed if the problem was solved and Open if not. Tickets from the
+            same chat are merged into one.
           </p>
         </div>
       </div>

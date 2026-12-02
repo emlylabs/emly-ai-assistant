@@ -35,7 +35,7 @@ type StepId = "voice" | "knowledge" | "try" | "embed";
 // these we open the wizard on the Knowledge step with a primed dropzone.
 // Keep in sync with `services/bot_templates.py` — Lead capture is the
 // only non-RAG template in the current catalog.
-const RAG_TEMPLATE_IDS = new Set(["support-faq", "internal-knowledge-base", "blank"]);
+const RAG_TEMPLATE_IDS = new Set(["support-faq", "support-tickets", "internal-knowledge-base", "blank"]);
 
 const ALL_STEPS: { id: StepId; label: string; icon: typeof Mic }[] = [
   { id: "voice", label: "Voice", icon: Mic },

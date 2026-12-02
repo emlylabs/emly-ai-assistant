@@ -51,12 +51,19 @@ from config import EMBEDDING_MODEL_NAME, LATEST_N_MESSAGES, \
     INTENT_DETECTION_PROMPT, DEFAULT_MESSAGE
 
 from agents.intent_routing import (
+    DEFAULT_TICKET_OFFER,
     OUT_OF_SCOPE_REPLY,
     collects_contact_details,
+    declines_email,
     prefer_answer_topic,
+    ticket_consent,
+    ticket_settings,
+    ticket_topic_name,
+    wants_ticket,
     wants_to_be_contacted,
 )
 from agents.rag_manager import get_rag_manager
+from integrations.common.contact_fields import looks_like_email
 from services.bot_config import BotConfigInvalid, get_config_for_bot
 from services.public_citations import citation_page
 from cachetools import TTLCache
@@ -121,6 +128,19 @@ def fence_context(text: str) -> str:
     return f"{CONTEXT_GUARD}\n{CONTEXT_START}\n{clean}\n{CONTEXT_END}"
 
 
+DEFAULT_TICKET_CONFIRMATION = "Thanks! I've passed this to our support team. You'll hear back at {email}."
+_EMAIL_IN_TEXT = re.compile(r"[^\s@<>(),;:\"']+@[^\s@<>(),;:\"']+\.[^\s@<>(),;:\"']+")
+
+
+def find_email(text: str) -> Optional[str]:
+    """The first email address written in ``text``, or None."""
+    for match in _EMAIL_IN_TEXT.finditer(text or ""):
+        candidate = match.group().rstrip(".!?")
+        if looks_like_email(candidate):
+            return candidate
+    return None
+
+
 # --- Data Structures ---
 
 class ConversationState(TypedDict):
@@ -174,6 +194,9 @@ class TopicConfig:
     requires_rag: bool = False
     # New flag to control agent behavior directly from config
     skip_slot_filling: bool = False
+    # Support-ticket skill settings (helpdesk_providers, offer_text, ...).
+    # Set only on the bot's "Create support ticket" skill.
+    ticket: Optional[Dict[str, Any]] = None
 
     def __post_init__(self):
         """Ensure that slot dictionaries are converted to SlotDefinition objects."""
@@ -404,6 +427,8 @@ class ConversationManager:
             for name in topics
         }
         self.current_topic: Optional[str] = None
+        # True for the turn where the visitor asked for, or accepted, a ticket.
+        self.ticket_consent = False
         self.global_context: Dict[str, Any] = {}
         self.bot_id = bot_id
         self.user_id = user_id
@@ -487,6 +512,20 @@ class ConversationManager:
         return "\n".join(
             f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {m.content}" for m in window
         )
+
+    def last_assistant_text(self) -> str:
+        """The bot's previous reply in this session, or ""."""
+        for message in reversed(self.global_memory.chat_memory.messages):
+            if isinstance(message, AIMessage):
+                return message.content if isinstance(message.content, str) else str(message.content)
+        return ""
+
+    def user_texts(self) -> List[str]:
+        """The visitor's messages still in the session window, oldest first."""
+        return [
+            m.content for m in self.global_memory.chat_memory.messages
+            if isinstance(m, HumanMessage) and isinstance(m.content, str)
+        ]
 
     def get_topic_memory(self, topic_name: str) -> ConversationBufferWindowMemory:
         """Get the memory for a specific topic."""
@@ -716,6 +755,10 @@ class TopicAgent(BaseAgent):
         # because this topic was selected and the first missing slot was asked
         # immediately. A quote or callback request still starts the form; a
         # form already in progress keeps going.
+        settings = ticket_settings(self.config)
+        if settings is not None:
+            return self._handle_ticket(state, user_input, slot_state, settings)
+
         if (
             not slot_state["is_active"]
             and collects_contact_details(self.config)
@@ -818,6 +861,105 @@ class TopicAgent(BaseAgent):
                 except Exception:
                     log.exception("CRM lead sync could not be scheduled")
         return state
+
+    # --- Support-ticket skill ------------------------------------------------
+
+    def _reply(self, state: ConversationState, text: str, *, active: bool, attempts: int = 0) -> ConversationState:
+        """Set a fixed reply (streamed or not) and the slot-filling flags."""
+        if state.get("stream", False):
+            def one_chunk():
+                yield text
+            state["response"] = one_chunk()
+        else:
+            state["response"] = text
+        state["conversation_complete"] = not active
+        state["needs_slot_filling"] = active
+        state["is_slot_filling_active"] = active
+        state["slot_filling_attempts"] = attempts
+        state["skip_router"] = active
+        state["citations"] = []
+        if not active:
+            self.conversation_manager.reset_slot_filling_state(self.topic_name)
+            self.slot_manager.reset_slots(self.topic_name)
+        return state
+
+    def _known_email(self) -> Optional[str]:
+        """The visitor's email if we already have it: profile, another skill, or the chat."""
+        try:
+            from models.emly_users import EMLYUsers
+
+            user = EMLYUsers.get_user_by_id(self.conversation_manager.bot_id, self.user_id)
+            if user is not None and looks_like_email((getattr(user, "email", None) or "").strip()):
+                return user.email.strip()
+        except Exception:
+            log.debug("visitor profile lookup failed", exc_info=True)
+        for slots in self.slot_manager.filled_slots.values():
+            for value in slots.values():
+                if isinstance(value, str) and looks_like_email(value.strip()):
+                    return value.strip()
+        for text in reversed(self.conversation_manager.user_texts()):
+            found = find_email(text)
+            if found:
+                return found
+        return None
+
+    def _ticket_question(self) -> str:
+        email_slot = next((s for s in self.config.slots if s.name == "email"), None)
+        if email_slot is not None and email_slot.prompt_template:
+            return email_slot.prompt_template
+        return "Sure. What email address should our support team reply to?"
+
+    def _handle_ticket(self, state: ConversationState, user_input: str, slot_state: Dict[str, Any],
+                       settings: Dict[str, Any]) -> ConversationState:
+        """Ask for the email (unless known), then file the ticket in the background.
+
+        Reached only after the visitor asked for a ticket or accepted the
+        bot's offer. A visitor who won't share an email gets the skill's
+        fallback requester, when one is set.
+        """
+        active = slot_state["is_active"]
+        if not active and not (self.conversation_manager.ticket_consent or wants_ticket(user_input)):
+            return self._reply(state, "If you'd like me to create a support ticket, just say so.", active=False)
+
+        email: Optional[str] = None
+        anonymous = False
+        if not active:
+            email = self._known_email()
+            if email is None:
+                return self._reply(state, self._ticket_question(), active=True)
+        else:
+            email = find_email(user_input)
+            if email is None:
+                attempts = slot_state["attempts"] + 1
+                if declines_email(user_input) or attempts >= MAX_SLOT_FILLING_ATTEMPTS:
+                    fallback = (settings.get("fallback_email") or "").strip()
+                    if not looks_like_email(fallback):
+                        return self._reply(
+                            state,
+                            "No problem. I need an email address to create a ticket, so I haven't created one. "
+                            "Just ask again whenever you'd like one.",
+                            active=False,
+                        )
+                    email, anonymous = fallback, True
+                else:
+                    return self._reply(
+                        state, "That doesn't look like an email address. Could you type it again?",
+                        active=True, attempts=attempts,
+                    )
+
+        from helpdesk.conversation import schedule_conversation_ticket
+
+        filed = schedule_conversation_ticket(
+            self.conversation_manager.bot_id, self.user_id, self.session_id, email, settings, anonymous=anonymous,
+        )
+        if not filed:
+            text = "Sorry, I couldn't create a ticket right now. Please try again a little later."
+        elif anonymous:
+            text = "No problem. I've passed this conversation to our support team."
+        else:
+            template = (settings.get("confirmation") or "").strip() or DEFAULT_TICKET_CONFIRMATION
+            text = template.replace("{email}", email)
+        return self._reply(state, text, active=False)
 
     def _generate_slot_question(self, slot_def: SlotDefinition) -> str:
         """Generate a question to ask the user for a missing slot."""
@@ -1079,6 +1221,21 @@ class AgenticConversationHandler:
             slot_filling_attempts = slot_state["attempts"]
             is_slot_filling_active = slot_state["is_active"]
 
+        # "Yes" to the bot's ticket offer, or "create a ticket": go straight to
+        # the support-ticket skill. Deterministic, so a bare "yes" can't be
+        # routed anywhere else. No other form may be in progress.
+        self.conversation_manager.ticket_consent = False
+        topics = getattr(self, "topics", None) or {}
+        ticket_name = ticket_topic_name(topics)
+        if ticket_name and not skip_router and ticket_consent(
+            user_input, self.conversation_manager.last_assistant_text(), topics[ticket_name]
+        ):
+            self.conversation_manager.ticket_consent = True
+            self.conversation_manager.current_topic = ticket_name
+            skip_router = True
+            slot_filling_attempts = 0
+            is_slot_filling_active = False
+
         initial_state = ConversationState(
             messages=[HumanMessage(content=user_input)],
             user_input=user_input,
@@ -1242,6 +1399,28 @@ class AgenticConversationHandler:
             return "No active topic to show slots for."
         return f"Unknown command: {command}"
 
+DEFAULT_TICKET_OFFER_WHEN = (
+    "After you have answered a customer's support question or problem, or when you cannot solve it, "
+    "offer to create a support ticket. Never offer one for greetings, small talk or sales questions."
+)
+
+
+def _ticket_offer_instruction(topics: Dict[str, Any]) -> str:
+    """The sentence added to answering skills when the bot has a support-ticket skill, or ""."""
+    for cfg in (topics or {}).values():
+        settings = cfg.get("ticket") if isinstance(cfg, dict) else None
+        if isinstance(settings, dict):
+            when = (settings.get("offer_when") or "").strip() or DEFAULT_TICKET_OFFER_WHEN
+            offer = (settings.get("offer_text") or "").strip() or DEFAULT_TICKET_OFFER
+            text = (
+                f"{when} When you offer it, end your reply with exactly this sentence: \"{offer}\" "
+                "Don't say a ticket has been created; the customer has to accept first."
+            )
+            # The answer template is formatted later; braces would be read as placeholders.
+            return text.replace("{", "(").replace("}", ")")
+    return ""
+
+
 def create_config(bot_id: str) -> Dict[str, Any]:
     """Build the runtime config dict for a single bot.
 
@@ -1299,6 +1478,7 @@ def create_config(bot_id: str) -> Dict[str, Any]:
         # All RAG-enabled topics share the bot's single Qdrant tenant.
         # The collection is bot-scoped via payload filter, not per-topic.
         c_forms_selected = bot_config.get("c_forms_selected", [])
+        ticket_offer = _ticket_offer_instruction(config.get("topics", {}))
         for topic in config.get("topics", {}):
             topic_prompt = config["topics"][topic].get("prompts", {})
             trigger_prompts = process_trigger_prompts(c_forms_selected, topic)
@@ -1320,6 +1500,11 @@ def create_config(bot_id: str) -> Dict[str, Any]:
             if "{user_input}" not in llm_response:
                 parts.extend(["### User Request starts: ###", "{user_input}", "### User Request ends. ###"])
             
+            # Support-ticket skill: answering skills offer a ticket when it fits.
+            topic_cfg = config["topics"][topic]
+            if ticket_offer and not topic_cfg.get("ticket") and topic_cfg.get("skip_slot_filling", False):
+                parts.extend(["", "### Support ticket ###", ticket_offer, "### End support ticket ###"])
+
             # Add trigger prompts as conditional special instructions at the end
             if trigger_prompts and trigger_prompts.strip():
                 parts.extend([
@@ -1378,6 +1563,23 @@ class _BotRuntime:
     rag_manager: RAGManager
 
 
+def runtime_llm_kwargs(settings) -> Dict[str, Any]:
+    """``ChatOpenAI`` arguments for a bot's chat runtime."""
+    return {
+        **settings.chat_kwargs(),
+        "temperature": TEMPERATURE,
+        "timeout": 30,
+        "max_retries": 2,
+        # Token usage on the final stream chunk. ``stream_usage`` adds
+        # ``stream_options: {include_usage: true}`` to streaming requests
+        # only. Passing ``stream_options`` directly sent it on every
+        # ``invoke()`` too, which strict OpenAI-compatible gateways reject
+        # ("stream_options ... only allowed when stream is true").
+        # Non-streaming calls read usage from the AIMessage.
+        "stream_usage": True,
+    }
+
+
 class ConversationSessionManager:
     """Multi-tenant session registry (Tier 1 / Phase 3 of multi-bot-plan).
 
@@ -1403,18 +1605,7 @@ class ConversationSessionManager:
         settings = llm_settings.require(
             bot_id, {"model": config.get("model_name"), "api_endpoint": config.get("api_endpoint")}
         )
-        llm_kwargs = {
-            **settings.chat_kwargs(),
-            "temperature": TEMPERATURE,
-            "timeout": 30,
-            "max_retries": 2,
-            # OpenAI emits token usage on the final stream chunk only when
-            # this is set. Phase 2 of the backend backfill enables it so
-            # streaming-mode telemetry capture is unblocked when we wire
-            # it. (Non-streaming pulls usage from the AIMessage directly.)
-            "stream_options": {"include_usage": True},
-        }
-        llm = ChatOpenAI(**llm_kwargs)
+        llm = ChatOpenAI(**runtime_llm_kwargs(settings))
         topics = {
             t_name: TopicConfig(**t_config)
             for t_name, t_config in config.get("topics", {}).items()

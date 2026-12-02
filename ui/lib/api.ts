@@ -552,6 +552,9 @@ export type CrmConnection = {
   login_url?: string | null;
 };
 
+/** One model from the endpoint's `/models` list. */
+export type LlmModelOption = { id: string; name?: string };
+
 /** One input on a helpdesk's credential form, described by the server. */
 export type HelpdeskField = {
   key: string;
@@ -1653,6 +1656,14 @@ export const api = {
       "PUT",
       `/bots/${encodeURIComponent(slug)}/api-key`,
       { api_key }
+    ),
+  /** Models the endpoint offers. A blank `api_key` uses the saved key, but
+   * only when `api_endpoint` is the endpoint that key is saved for. */
+  listLlmModels: (slug: string, body: { api_endpoint?: string; api_key?: string }) =>
+    request<{ endpoint_host: string; models: LlmModelOption[] }>(
+      "POST",
+      `/bots/${encodeURIComponent(slug)}/llm/models`,
+      body
     ),
   ragSearch: (
     slug: string,

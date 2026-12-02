@@ -80,7 +80,7 @@ def purge_one(bot: BotModel) -> None:
         from models.crawl_schedules import CrawlSchedule
         from models.crm_connections import CrmConnection
         from models.emly_sessions import EMLYSession
-        from models.helpdesk_connections import HelpdeskConnection, HelpdeskTicket
+        from models.helpdesk_connections import HelpdeskConnection, HelpdeskSessionTicket, HelpdeskTicket
 
         from db.db import DB
 
@@ -92,6 +92,7 @@ def purge_one(bot: BotModel) -> None:
             CrawlSchedule.delete().where(CrawlSchedule.bot_id == bot_id).execute()
             CrmConnection.delete().where(CrmConnection.bot_id == bot_id).execute()
             HelpdeskTicket.delete().where(HelpdeskTicket.bot_id == bot_id).execute()
+            HelpdeskSessionTicket.delete().where(HelpdeskSessionTicket.bot_id == bot_id).execute()
             HelpdeskConnection.delete().where(HelpdeskConnection.bot_id == bot_id).execute()
             BotConfigHistory.delete().where(BotConfigHistory.bot_id == bot_id).execute()
             EMLYSession.delete().where(EMLYSession.bot_id == bot_id).execute()

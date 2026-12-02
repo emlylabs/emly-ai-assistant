@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional
 
 from helpdesk.contracts import SupportRequest
@@ -17,6 +18,13 @@ _INTERNAL_KEYS = frozenset({
 _FIELD_LIMIT = 40
 _VALUE_LIMIT = 1000
 TRANSCRIPT_LIMIT = 20
+# Form triggers the bot emits for the widget. Never part of what a person reads.
+_INTERNAL_CODE = re.compile(r"<internal_code>.*?(?:</internal_code>|$)", re.IGNORECASE | re.DOTALL)
+
+
+def clean_message(text: str) -> str:
+    """Message text as a person reads it: no ``<internal_code>`` form triggers."""
+    return _INTERNAL_CODE.sub("", text or "").strip()
 
 
 def _label(key: str) -> str:
@@ -45,8 +53,13 @@ def form_fields(action: dict) -> tuple:
     return tuple(rows)
 
 
-def recent_transcript(bot_id: str, user_id: Optional[str], session_id: Optional[str]) -> tuple:
-    """``((role, text), ...)``, oldest first, without form-submission markers. Empty on any error."""
+def recent_transcript(
+    bot_id: str, user_id: Optional[str], session_id: Optional[str], limit: int = TRANSCRIPT_LIMIT
+) -> tuple:
+    """``((role, text), ...)``, oldest first, at most ``limit`` turns.
+
+    Form submissions and ``<internal_code>`` triggers are left out. Empty on any error.
+    """
     if not (bot_id and user_id and session_id):
         return ()
     try:
@@ -60,10 +73,10 @@ def recent_transcript(bot_id: str, user_id: Optional[str], session_id: Optional[
     for message in messages:  # newest first
         if is_form_submission(getattr(message, "expanded_query", None)):
             continue
-        body = (getattr(message, "message", "") or "").strip()
+        body = clean_message(getattr(message, "message", "") or "")
         if body:
             turns.append(((getattr(message, "role", "") or "").lower(), body))
-        if len(turns) >= TRANSCRIPT_LIMIT:
+        if len(turns) >= limit:
             break
     return tuple(reversed(turns))
 

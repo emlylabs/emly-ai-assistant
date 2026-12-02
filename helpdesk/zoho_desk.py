@@ -17,6 +17,8 @@ from helpdesk.contracts import (
     HelpdeskError,
     HelpdeskProvider,
     SupportRequest,
+    TicketPriority,
+    TicketStatus,
     require_ticket_id,
 )
 from helpdesk.formatting import as_html
@@ -25,6 +27,15 @@ from integrations.common.http import read_json
 from integrations.common.text import split_name
 
 log = logging.getLogger(__name__)
+
+_STATUS = {TicketStatus.OPEN: "Open", TicketStatus.CLOSED: "Closed"}
+# Zoho Desk ships with High / Medium / Low.
+_PRIORITY = {
+    TicketPriority.LOW: "Low",
+    TicketPriority.NORMAL: "Medium",
+    TicketPriority.HIGH: "High",
+    TicketPriority.URGENT: "High",
+}
 
 
 def _zoho_desk_id(value: object, what: str) -> str:
@@ -92,7 +103,14 @@ class ZohoDeskAdapter(BaseHelpdeskAdapter, HelpdeskProvider, ConnectionVerifier)
             return None
         return ExistingTicket(id=ticket_id, status=str(ticket.get("status") or ""))
 
-    async def create_ticket(self, request: SupportRequest, subject: str, body: str) -> str:
+    async def create_ticket(
+        self,
+        request: SupportRequest,
+        subject: str,
+        body: str,
+        status: TicketStatus = TicketStatus.OPEN,
+        priority: TicketPriority | None = None,
+    ) -> str:
         first, last = split_name(request.name, request.email)
         contact = {"email": request.email[:100], "lastName": last}
         if first:
@@ -108,6 +126,10 @@ class ZohoDeskAdapter(BaseHelpdeskAdapter, HelpdeskProvider, ConnectionVerifier)
         }
         if request.phone:
             payload["phone"] = request.phone[:50]
+        if status is not TicketStatus.OPEN:
+            payload["status"] = _STATUS[status]
+        if priority is not None:
+            payload["priority"] = _PRIORITY[priority]
         response = await self._request("POST", "/tickets", json_body=payload)
         ticket_id = require_ticket_id(read_json(response).get("id"))
         await self._tag(ticket_id)
@@ -129,6 +151,10 @@ class ZohoDeskAdapter(BaseHelpdeskAdapter, HelpdeskProvider, ConnectionVerifier)
             f"/tickets/{ticket_id}/comments",
             json_body={"isPublic": False, "contentType": "plainText", "content": body},
         )
+
+    async def set_status(self, ticket: ExistingTicket, status: TicketStatus) -> None:
+        ticket_id = require_ticket_id(ticket.id)
+        await self._request("PATCH", f"/tickets/{ticket_id}", json_body={"status": _STATUS[status]})
 
     async def verify(self) -> None:
         await self._request("GET", "/departments", params={"limit": 1})

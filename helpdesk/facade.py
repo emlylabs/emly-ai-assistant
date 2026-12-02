@@ -25,9 +25,9 @@ class TicketSyncFacade:
 
             connections = HelpdeskConnections
         if strategy is None:
-            from models.helpdesk_connections import HelpdeskTickets
+            from models.helpdesk_connections import HelpdeskSessionTickets, HelpdeskTickets
 
-            strategy = OpenOrNoteStrategy(HelpdeskTickets)
+            strategy = OpenOrNoteStrategy(HelpdeskTickets, HelpdeskSessionTickets)
         self._connections = connections
         self._factory = factory or HelpdeskProviderFactory.instance()
         self._strategy = strategy

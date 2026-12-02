@@ -9,6 +9,10 @@ this module.
 on a connection, so a second submission adds a note to it instead of
 opening another. The requester is stored as a keyed hash of their email,
 not the email itself.
+
+``helpdesk_session_ticket`` remembers the ticket a chat already has on a
+connection, so a form ticket and the conversation ticket from the same
+chat become one ticket.
 """
 from __future__ import annotations
 
@@ -88,6 +92,21 @@ class HelpdeskTicket(Model):
         indexes = ((("connection_id", "requester_key"), True),)
 
 
+class HelpdeskSessionTicket(Model):
+    id = CharField(max_length=64, primary_key=True)
+    bot_id = CharField(max_length=255)
+    connection_id = CharField(max_length=64)
+    session_id = CharField(max_length=255)
+    ticket_id = CharField(max_length=32)
+    created_at = DateTimeField()
+    updated_at = DateTimeField()
+
+    class Meta:
+        database = DB
+        table_name = "helpdesk_session_ticket"
+        indexes = ((("connection_id", "session_id"), True),)
+
+
 def _iso(value: Optional[datetime]) -> Optional[str]:
     if value is None:
         return None
@@ -144,7 +163,7 @@ class HelpdeskConnectionsTable:
 
     def __init__(self, db):
         self.db = db
-        db.create_tables([HelpdeskConnection, HelpdeskTicket])
+        db.create_tables([HelpdeskConnection, HelpdeskTicket, HelpdeskSessionTicket])
 
     # --- reads -------------------------------------------------------------
 
@@ -358,6 +377,7 @@ class HelpdeskConnectionsTable:
             return False
         with DB.atomic():
             HelpdeskTicket.delete().where(HelpdeskTicket.connection_id == row.id).execute()
+            HelpdeskSessionTicket.delete().where(HelpdeskSessionTicket.connection_id == row.id).execute()
             HelpdeskConnection.delete().where(HelpdeskConnection.id == row.id).execute()
         return True
 
@@ -402,5 +422,36 @@ class HelpdeskTicketsTable:
         ).execute()
 
 
+class HelpdeskSessionTicketsTable:
+    """The ``SessionLedger``: which ticket a chat already has on a connection."""
+
+    def ticket_for(self, connection_id: str, session_id: str) -> Optional[str]:
+        if not session_id:
+            return None
+        row = HelpdeskSessionTicket.get_or_none(
+            (HelpdeskSessionTicket.connection_id == connection_id) & (HelpdeskSessionTicket.session_id == session_id)
+        )
+        return row.ticket_id if row else None
+
+    def remember(self, bot_id: str, connection_id: str, session_id: str, ticket_id: str) -> None:
+        if not session_id:
+            return
+        now = datetime.utcnow()
+        updated = HelpdeskSessionTicket.update(ticket_id=ticket_id, updated_at=now).where(
+            (HelpdeskSessionTicket.connection_id == connection_id) & (HelpdeskSessionTicket.session_id == session_id)
+        ).execute()
+        if not updated:
+            HelpdeskSessionTicket.create(
+                id=str(uuid.uuid4()), bot_id=bot_id, connection_id=connection_id,
+                session_id=session_id, ticket_id=ticket_id, created_at=now, updated_at=now,
+            )
+
+    def purge_older_than(self, bot_id: str, cutoff: datetime) -> int:
+        return HelpdeskSessionTicket.delete().where(
+            (HelpdeskSessionTicket.bot_id == bot_id) & (HelpdeskSessionTicket.updated_at < cutoff)
+        ).execute()
+
+
 HelpdeskConnections = HelpdeskConnectionsTable(DB)
 HelpdeskTickets = HelpdeskTicketsTable()
+HelpdeskSessionTickets = HelpdeskSessionTicketsTable()
