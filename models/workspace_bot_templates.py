@@ -30,6 +30,8 @@ class WorkspaceBotTemplate(Model):
     description = CharField(max_length=512, null=True)
     config_json = TextField()
     created_by_admin_id = CharField(max_length=64, null=True)
+    # 016_workspaces: NULL means a global template (superadmin-managed).
+    workspace_id = CharField(max_length=64, null=True, index=True)
     created_at = DateTimeField()
     updated_at = DateTimeField()
 
@@ -44,6 +46,7 @@ class WorkspaceBotTemplateModel(BaseModel):
     description: Optional[str] = None
     config_json: Dict[str, Any]
     created_by_admin_id: Optional[str] = None
+    workspace_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
 
@@ -68,6 +71,16 @@ class WorkspaceBotTemplatesTable:
         rows = WorkspaceBotTemplate.select().order_by(WorkspaceBotTemplate.created_at.desc())
         return [_row_to_model(r) for r in rows]
 
+    def list_for_workspace(self, workspace_id: str) -> List[WorkspaceBotTemplateModel]:
+        """Templates usable in ``workspace_id``: its own plus global ones."""
+        rows = (
+            WorkspaceBotTemplate.select()
+            .where((WorkspaceBotTemplate.workspace_id == workspace_id)
+                   | WorkspaceBotTemplate.workspace_id.is_null())
+            .order_by(WorkspaceBotTemplate.created_at.desc())
+        )
+        return [_row_to_model(r) for r in rows]
+
     def get_by_id(self, id: str) -> Optional[WorkspaceBotTemplateModel]:
         try:
             return _row_to_model(WorkspaceBotTemplate.get(WorkspaceBotTemplate.id == id))
@@ -82,6 +95,7 @@ class WorkspaceBotTemplatesTable:
         config_json: Dict[str, Any],
         description: Optional[str] = None,
         created_by_admin_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> WorkspaceBotTemplateModel:
         now = datetime.utcnow()
         WorkspaceBotTemplate.create(
@@ -90,6 +104,7 @@ class WorkspaceBotTemplatesTable:
             description=description,
             config_json=json.dumps(config_json),
             created_by_admin_id=created_by_admin_id,
+            workspace_id=workspace_id,
             created_at=now,
             updated_at=now,
         )

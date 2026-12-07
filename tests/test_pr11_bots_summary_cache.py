@@ -26,14 +26,19 @@ def summary_env(isolated_db):
     from services.auth.dependencies import get_admin
 
     admin_bots._SUMMARY_CACHE.clear()
+    from models.workspaces import Workspaces
+
     owner = AdminUsers.insert(id=f"adm-{uuid.uuid4().hex[:6]}", email="own@x.example", is_active=True)
+    ws = Workspaces.create(slug=f"sum-{uuid.uuid4().hex[:6]}", name="Summary")
     bots = [
-        Bots.insert(id=f"bot-{uuid.uuid4().hex[:8]}", slug=f"s{i}-{uuid.uuid4().hex[:6]}", name=f"S{i}")
+        Bots.insert(id=f"bot-{uuid.uuid4().hex[:8]}", slug=f"s{i}-{uuid.uuid4().hex[:6]}", name=f"S{i}",
+                    workspace_id=ws.id)
         for i in range(2)
     ]
     for b in bots:
-        AdminBotMemberships.grant(id=f"mbr-{uuid.uuid4().hex[:8]}", admin_id=owner.id,
-                                  bot_id=b.id, role="owner")
+        from tests._roles import grant_role
+
+        grant_role(owner.id, b.id, "owner")
 
     app = FastAPI()
     app.include_router(admin_bots.router, prefix="/api/admin")

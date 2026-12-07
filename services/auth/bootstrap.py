@@ -146,3 +146,64 @@ def bootstrap_pending_superadmin(data_dir: Optional[Path] = None) -> None:
             "set AUTH_LOCAL_BOOTSTRAP_PASSWORD to reset to a known value",
             bootstrap_email,
         )
+
+
+def bootstrap_superadmin_email() -> str:
+    return os.environ.get("AUTH_BOOTSTRAP_SUPERADMIN_EMAIL", "").strip().lower()
+
+
+def enforce_single_superadmin() -> None:
+    """There is exactly one superadmin: the account of
+    ``AUTH_BOOTSTRAP_SUPERADMIN_EMAIL``. Runs on every boot. Idempotent.
+
+    * That account exists → it holds the flag; any other superadmin
+      (left over from before workspaces) is demoted and made a Workspace
+      Admin of the Default workspace so they keep reaching the existing
+      bots. Each change is audited.
+    * It doesn't exist yet (first sign-in pending, or the env names a
+      person with no account) → nothing is changed, so the app can't end
+      up with no superadmin; a warning is logged if several exist.
+    """
+    from models.admin_users import AdminUser, AdminUsers
+
+    email = bootstrap_superadmin_email()
+    supers = list(
+        AdminUser.select().where(
+            (AdminUser.is_superadmin == True) & AdminUser.deleted_at.is_null()  # noqa: E712
+        )
+    )
+    owner = AdminUsers.get_by_email(email) if email else None
+    if owner is None:
+        if len(supers) > 1:
+            log.warning(
+                "[BOOTSTRAP] %d superadmins exist but AUTH_BOOTSTRAP_SUPERADMIN_EMAIL %s; "
+                "leaving them unchanged", len(supers),
+                "has no account yet" if email else "is unset",
+            )
+        return
+
+    from models.workspaces import WS_ROLE_ADMIN, Workspaces
+
+    def _audit(action: str, admin_id: str) -> None:
+        try:
+            from services.audit import audit
+
+            audit(action, admin_id=None, target_type="admin", target_id=admin_id,
+                  payload={"reason": "single_superadmin", "bootstrap_email": email})
+        except Exception:
+            log.warning("[BOOTSTRAP] audit of %s failed", action, exc_info=True)
+
+    if not owner.is_superadmin:
+        AdminUsers.set_superadmin(owner.id, True)
+        log.warning("[BOOTSTRAP] %s is the configured superadmin; flag set", email)
+        _audit("admin.superadmin_granted", owner.id)
+    for row in supers:
+        if row.id == owner.id:
+            continue
+        AdminUsers.set_superadmin(row.id, False)
+        Workspaces.add_member(row.id, Workspaces.ensure_default().id, WS_ROLE_ADMIN)
+        log.warning(
+            "[BOOTSTRAP] demoted extra superadmin %s to Workspace Admin of Default "
+            "(only %s may be superadmin)", row.email, email,
+        )
+        _audit("admin.superadmin_revoked", row.id)

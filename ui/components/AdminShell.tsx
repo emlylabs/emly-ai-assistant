@@ -4,8 +4,18 @@ import { signOut } from "@/lib/signOut";
 import { ReactNode, useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import Link from "next/link";
-import { Bot, Globe, Settings as SettingsIcon, Users, type LucideIcon } from "lucide-react";
-import { AdminUser, Bot as BotType, api, loginUrl, startProactiveRefresh } from "@/lib/api";
+import {
+  Bot,
+  Building2,
+  Globe,
+  LayoutTemplate,
+  Settings as SettingsIcon,
+  ShieldCheck,
+  Users,
+  type LucideIcon,
+} from "lucide-react";
+import { Bot as BotType, api, startProactiveRefresh } from "@/lib/api";
+import { loadMe, roleLabel, useWorkspace } from "@/lib/workspace";
 import SystemBanners from "@/components/SystemBanners";
 import SidebarFooter from "@/components/SidebarFooter";
 import TopBar from "@/components/TopBar";
@@ -29,17 +39,23 @@ function readCollapsed(): boolean {
 }
 
 // Cross-bot navigation only. Per-bot pages use `<BotShell>` instead.
-const NAV: { href: string; label: string; icon: LucideIcon }[] = [
-  { href: "/bots", label: "Bots", icon: Bot },
-  { href: "/admins", label: "Admins", icon: Users },
-  { href: "/workspace/crawls", label: "Crawls", icon: Globe },
-  { href: "/workspace/settings", label: "Workspace", icon: SettingsIcon },
+// ``who``: everyone | workspace (Workspace Admin of the current workspace,
+// or the superadmin) | superadmin.
+type NavItem = { href: string; label: string; icon: LucideIcon; who: "everyone" | "workspace" | "superadmin" };
+const NAV_ALL: NavItem[] = [
+  { href: "/bots", label: "Bots", icon: Bot, who: "everyone" },
+  { href: "/workspace/members", label: "Members", icon: Users, who: "workspace" },
+  { href: "/workspace/crawls", label: "Crawls", icon: Globe, who: "everyone" },
+  { href: "/workspace/templates", label: "Templates", icon: LayoutTemplate, who: "workspace" },
+  { href: "/workspaces", label: "Workspaces", icon: Building2, who: "superadmin" },
+  { href: "/admins", label: "Users", icon: ShieldCheck, who: "superadmin" },
+  { href: "/workspace/settings", label: "Platform", icon: SettingsIcon, who: "superadmin" },
 ];
 
 export default function AdminShell({ children }: { children: ReactNode }) {
   const router = useRouter();
   const pathname = usePathname();
-  const [me, setMe] = useState<AdminUser | null>(null);
+  const { me, workspace, workspaces, isSuperadmin, isWorkspaceAdmin, select } = useWorkspace();
   const [bots, setBots] = useState<BotType[] | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -65,9 +81,7 @@ export default function AdminShell({ children }: { children: ReactNode }) {
     // (signature + audience + claim shape). Non-blocking — we render
     // the empty shell with a "Loading…" state while it runs, and
     // bounce to /login if it 401s.
-    api
-      .me()
-      .then(setMe)
+    loadMe()
       .catch((err: any) => {
         if (err?.status === 401) {
           // Preserve the deep-linked URL so the user lands back on the
@@ -91,10 +105,17 @@ export default function AdminShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!me) return;
     api
-      .listBots()
+      .listBots(workspace?.id)
       .then(setBots)
       .catch(() => setBots([]));
-  }, [me]);
+  }, [me, workspace?.id]);
+
+  const NAV = NAV_ALL.filter(
+    (n) =>
+      n.who === "everyone" ||
+      (n.who === "workspace" && isWorkspaceAdmin) ||
+      (n.who === "superadmin" && isSuperadmin),
+  );
 
   function onJumpToBot(slug: string) {
     if (!slug) return;
@@ -187,7 +208,35 @@ export default function AdminShell({ children }: { children: ReactNode }) {
           {...swipeHandlers}
         >
           <nav className="sidebar-nav">
-            <div className="nav-label">Workspace</div>
+            {workspaces.length > 0 && !collapsed && (
+              <div className="workspace-switcher" style={{ padding: "4px 8px 12px" }}>
+                <label className="nav-label" htmlFor="workspace-switcher">Workspace</label>
+                <select
+                  id="workspace-switcher"
+                  value={workspace?.slug ?? ""}
+                  onChange={(e) => {
+                    select(e.target.value);
+                    if (pathname?.startsWith("/bots/")) router.push("/bots");
+                  }}
+                  style={{ width: "100%" }}
+                >
+                  {workspaces.map((w) => (
+                    <option key={w.id} value={w.slug}>{w.name}</option>
+                  ))}
+                </select>
+                {workspace && (
+                  <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                    {roleLabel(workspace.role)}
+                  </div>
+                )}
+              </div>
+            )}
+            {me && workspaces.length === 0 && !isSuperadmin && !collapsed && (
+              <div className="muted" style={{ fontSize: 12, padding: "4px 12px 12px" }}>
+                You don&apos;t have access to any workspace yet. Ask an admin to invite you.
+              </div>
+            )}
+            <div className="nav-label">Navigate</div>
             {NAV.map(({ href, label, icon: Icon }) => {
               const active = pathname === href || pathname?.startsWith(`${href}/`);
               const link = (

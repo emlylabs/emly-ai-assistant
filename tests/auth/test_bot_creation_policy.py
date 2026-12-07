@@ -1,4 +1,5 @@
-"""C2: who may create bots — BOT_CREATION=writers (default) | any | superadmin."""
+"""C2: who may create bots — the superadmin anywhere, a Workspace Admin in
+their own workspace. Bot Admins and viewers never create bots."""
 
 from __future__ import annotations
 
@@ -35,64 +36,81 @@ def _admin(superadmin=False):
                              is_active=True, is_superadmin=superadmin)
 
 
-def _member(admin, role):
-    from models.admin_bot_memberships import AdminBotMemberships
-    from models.bots import Bots
+def _workspace():
+    from models.workspaces import Workspaces
 
-    bot = Bots.insert(id=f"bot-{uuid.uuid4().hex[:8]}", slug=f"m-{uuid.uuid4().hex[:6]}", name="M")
-    AdminBotMemberships.grant(id=f"mbr-{uuid.uuid4()}", admin_id=admin.id, bot_id=bot.id, role=role)
+    return Workspaces.create(slug=f"ws-{uuid.uuid4().hex[:6]}", name="WS")
+
+
+def _member(admin, role, ws):
+    from models.bots import Bots
+    from services.auth.user_resolver import grant_bot_admin
+
+    bot = Bots.insert(id=f"bot-{uuid.uuid4().hex[:8]}", slug=f"m-{uuid.uuid4().hex[:6]}", name="M",
+                      workspace_id=ws.id)
+    grant_bot_admin(admin.id, bot, role)
     return bot
 
 
-def _create(client) -> int:
+def _create(client, ws) -> int:
     slug = f"new-{uuid.uuid4().hex[:6]}"
-    return client.post("/api/admin/bots", json={"slug": slug, "name": "New"}).status_code
+    return client.post("/api/admin/bots", json={"slug": slug, "name": "New", "workspace_id": ws.id}).status_code
 
 
-# who: superadmin | owner | admin | viewer | none
-CASES = {
-    "writers": {"superadmin": True, "owner": True, "admin": True, "viewer": False, "none": False},
-    "any": {"superadmin": True, "owner": True, "admin": True, "viewer": True, "none": True},
-    "superadmin": {"superadmin": True, "owner": False, "admin": False, "viewer": False, "none": False},
-}
+# who: superadmin | workspace_admin | bot_admin | viewer | none
+CASES = {"superadmin": True, "workspace_admin": True, "bot_admin": False, "viewer": False, "none": False}
 
 
-@pytest.mark.parametrize("policy", list(CASES))
-@pytest.mark.parametrize("who", ["superadmin", "owner", "admin", "viewer", "none"])
-def test_bot_creation_policy(app_with, monkeypatch, policy, who):
-    monkeypatch.setenv("BOT_CREATION", policy)
+@pytest.mark.parametrize("who", list(CASES))
+def test_bot_creation(app_with, who):
+    from models.workspaces import WS_ROLE_ADMIN, Workspaces
+
+    ws = _workspace()
     admin = _admin(superadmin=(who == "superadmin"))
-    if who in ("owner", "admin", "viewer"):
-        _member(admin, who)
+    if who == "workspace_admin":
+        Workspaces.add_member(admin.id, ws.id, WS_ROLE_ADMIN)
+    elif who == "bot_admin":
+        _member(admin, "admin", ws)
+    elif who == "viewer":
+        _member(admin, "viewer", ws)
     client = app_with(admin)
-    allowed = CASES[policy][who]
-    status = _create(client)
+    allowed = CASES[who]
+    status = _create(client, ws)
     assert status == (201 if allowed else 403), status
     assert client.get("/api/admin/auth/me").json()["can_create_bots"] is allowed
 
 
-def test_default_policy_is_writers(app_with, monkeypatch):
-    from services.authz import bot_creation_policy
+def test_workspace_admin_cannot_create_in_another_workspace(app_with):
+    from models.workspaces import WS_ROLE_ADMIN, Workspaces
 
-    monkeypatch.delenv("BOT_CREATION", raising=False)
-    assert bot_creation_policy() == "writers"
-    viewer = _admin()
-    _member(viewer, "viewer")
-    r = app_with(viewer).post("/api/admin/bots", json={"slug": "v-bot", "name": "V"})
+    mine, other = _workspace(), _workspace()
+    admin = _admin()
+    Workspaces.add_member(admin.id, mine.id, WS_ROLE_ADMIN)
+    client = app_with(admin)
+    assert _create(client, mine) == 201
+    r = client.post("/api/admin/bots", json={"slug": f"x-{uuid.uuid4().hex[:6]}", "name": "X", "workspace_id": other.id})
     assert r.status_code == 403
     assert r.json()["detail"]["code"] == "bot_creation_not_allowed"
 
 
-def test_unknown_policy_falls_back_to_writers(monkeypatch):
-    from services.authz import bot_creation_policy
+def test_created_bot_lands_in_the_workspace(app_with):
+    from models.bots import Bots
 
-    monkeypatch.setenv("BOT_CREATION", "everyone-please")
-    assert bot_creation_policy() == "writers"
+    ws = _workspace()
+    client = app_with(_admin(superadmin=True))
+    slug = f"in-ws-{uuid.uuid4().hex[:6]}"
+    r = client.post("/api/admin/bots", json={"slug": slug, "name": "In", "workspace_id": ws.slug})
+    assert r.status_code == 201, r.text
+    assert r.json()["workspace_id"] == ws.id
+    assert Bots.get_by_slug(slug).workspace_id == ws.id
+    listed = client.get("/api/admin/bots", params={"workspace_id": ws.id}).json()
+    assert [b["slug"] for b in listed] == [slug]
 
 
-def test_duplicate_is_also_gated(app_with, monkeypatch):
-    monkeypatch.setenv("BOT_CREATION", "writers")
+def test_duplicate_is_also_gated(app_with):
+    ws = _workspace()
     viewer = _admin()
-    src = _member(viewer, "viewer")
-    r = app_with(viewer).post("/api/admin/bots", json={"slug": "dup-x", "name": "D", "source_bot_id": src.id})
+    src = _member(viewer, "viewer", ws)
+    r = app_with(viewer).post("/api/admin/bots",
+                              json={"slug": f"dup-{uuid.uuid4().hex[:6]}", "name": "D", "source_bot_id": src.id, "workspace_id": ws.id})
     assert r.status_code == 403

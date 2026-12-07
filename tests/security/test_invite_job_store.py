@@ -37,9 +37,9 @@ def invite(isolated_db, monkeypatch):
 
 
 def _queue(pending, inviter):
-    from routes.admin_admins import _try_send_invite_email
+    from services.invite_email import schedule_invite_email
 
-    _try_send_invite_email(pending=pending, inviter=inviter, space_name="HR", role="viewer")
+    schedule_invite_email(pending_id=pending.id, inviter_id=inviter.id, space_name="HR", role="viewer")
 
 
 def _run(queued):

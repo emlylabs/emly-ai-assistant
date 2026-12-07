@@ -1,56 +1,74 @@
 "use client";
 
+/**
+ * Bot members: who can configure this bot.
+ *
+ * Workspace Admins of the bot's workspace (and the superadmin) manage
+ * this list. Workspace Admins appear as read-only "inherited" rows: their
+ * access comes from the workspace and is managed on its Members page.
+ * Bot-level grants are ``admin`` (edit) or ``viewer`` (read-only); the
+ * per-bot ``owner`` role is retired.
+ */
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useBot } from "@/components/BotShell";
 import Modal from "@/components/Modal";
 import {
-  AdminUser,
   ApiError,
+  GrantableRole,
   Membership,
   MyInvite,
-  Role,
+  WorkspaceMember,
   api,
 } from "@/lib/api";
+import { DEFAULT_WORKSPACE_ID } from "@/lib/workspace";
 
-const ROLES: Role[] = ["owner", "admin", "viewer"];
-type LeavingRole = "admin" | "viewer" | "revoke";
+const ROLES: GrantableRole[] = ["admin", "viewer"];
+const ROLE_LABEL: Record<string, string> = {
+  owner: "Workspace Admin",
+  admin: "Bot Admin",
+  viewer: "Viewer",
+};
+
+function errorCode(err: unknown): string | null {
+  const d = (err as { detail?: unknown })?.detail;
+  return d && typeof d === "object" && "code" in (d as object) ? String((d as { code: string }).code) : null;
+}
+
+const selectStyle = {
+  padding: "4px 8px",
+  background: "var(--paper)",
+  color: "var(--text)",
+  border: "1px solid var(--panel-border)",
+  borderRadius: 6,
+};
 
 export default function BotMembersPage() {
-  const { bot, currentRole, refreshBot } = useBot();
-  const router = useRouter();
+  const { bot, currentRole } = useBot();
   const slug = bot.slug;
-  const isOwner = currentRole === "owner";
+  const workspaceId = bot.workspace_id ?? DEFAULT_WORKSPACE_ID;
+  // ``owner`` here means Workspace Admin (or superadmin) of this bot's workspace.
+  const canManage = currentRole === "owner";
 
   const [members, setMembers] = useState<Membership[] | null>(null);
-  const [allAdmins, setAllAdmins] = useState<AdminUser[]>([]);
+  const [workspaceMembers, setWorkspaceMembers] = useState<WorkspaceMember[]>([]);
   const [pendingInvites, setPendingInvites] = useState<MyInvite[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [grantOpen, setGrantOpen] = useState(false);
   const [grantAdminId, setGrantAdminId] = useState("");
-  const [grantRole, setGrantRole] = useState<Role>("admin");
+  const [grantRole, setGrantRole] = useState<GrantableRole>("admin");
   const [submitting, setSubmitting] = useState(false);
   const [inlineError, setInlineError] = useState<{ adminId: string; msg: string } | null>(null);
-  const [transferOpen, setTransferOpen] = useState(false);
-  const [transferAdminId, setTransferAdminId] = useState("");
-  const [transferLeavingRole, setTransferLeavingRole] = useState<LeavingRole>("admin");
-  const [transferring, setTransferring] = useState(false);
-  const [transferError, setTransferError] = useState<string | null>(null);
-  // Invite-by-email form (owner-only) — invites people who aren't yet
-  // admins. The recipient gets an email and clicks through to
-  // /accept-invite.
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteRole, setInviteRole] = useState<Role>("admin");
+  const [inviteRole, setInviteRole] = useState<GrantableRole>("admin");
   const [inviteSubmitting, setInviteSubmitting] = useState(false);
   const [inviteResult, setInviteResult] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const list = await api.listBotAdmins(slug);
-      setMembers(list);
+      setMembers(await api.listBotAdmins(slug));
       setError(null);
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load members");
@@ -59,8 +77,7 @@ export default function BotMembersPage() {
 
   const refreshInvites = useCallback(async () => {
     try {
-      const data = await api.listInvitesForBot(slug);
-      setPendingInvites(data);
+      setPendingInvites(await api.listInvitesForBot(slug));
     } catch {
       setPendingInvites([]);
     }
@@ -71,12 +88,26 @@ export default function BotMembersPage() {
     refreshInvites();
   }, [refresh, refreshInvites]);
 
+  // Grant candidates: Bot Admins already in this workspace. Outsiders
+  // join through an invitation instead.
   useEffect(() => {
+    if (!canManage) return;
     api
-      .listAdmins()
-      .then((res) => setAllAdmins(res.admins))
-      .catch(() => setAllAdmins([]));
-  }, []);
+      .listWorkspaceMembers(workspaceId)
+      .then((res) => setWorkspaceMembers(res.members))
+      .catch(() => setWorkspaceMembers([]));
+  }, [canManage, workspaceId]);
+
+  const grantable = useMemo(() => {
+    const onBot = new Set(members?.map((m) => m.admin_id) ?? []);
+    return workspaceMembers.filter((m) => m.role === "member" && m.is_active && !onBot.has(m.admin_id));
+  }, [workspaceMembers, members]);
+
+  const emailOf = useCallback(
+    (m: Membership) =>
+      m.email ?? workspaceMembers.find((w) => w.admin_id === m.admin_id)?.email ?? m.admin_id,
+    [workspaceMembers],
+  );
 
   async function onSendInvite(e: FormEvent) {
     e.preventDefault();
@@ -84,32 +115,26 @@ export default function BotMembersPage() {
     setInviteError(null);
     setInviteResult(null);
     try {
-      const res = await api.createSpaceInvite({
-        email: inviteEmail,
-        bot_slug: slug,
-        role: inviteRole,
-      });
-      if (res.invite_url) {
-        setInviteResult(
-          `Invitation sent to ${inviteEmail}. Share this link if email is delayed: ${res.invite_url}`,
-        );
-      } else {
-        setInviteResult(
-          `Invitation created for ${inviteEmail}. Set PUBLIC_BASE_URL on the server to enable email delivery.`,
-        );
-      }
+      const res = await api.createSpaceInvite({ email: inviteEmail, bot_slug: slug, role: inviteRole });
+      setInviteResult(
+        res.invite_url
+          ? `Invitation sent to ${inviteEmail}. Share this link if the email is delayed: ${res.invite_url}`
+          : `Invitation created for ${inviteEmail}. Set PUBLIC_BASE_URL on the server to enable email delivery.`,
+      );
       setInviteEmail("");
       setInviteRole("admin");
       await refreshInvites();
-    } catch (err: any) {
-      const detail = err?.detail as { code?: string; role?: string } | undefined;
-      if (detail?.code === "already_member") {
-        setInviteError(`That email is already a member (${detail.role}).`);
-      } else if (detail?.code === "invite_already_pending") {
-        setInviteError("That email already has a pending invite for this space.");
-      } else {
-        setInviteError(err?.message ?? "Failed to send invitation");
-      }
+    } catch (err: unknown) {
+      const code = errorCode(err);
+      setInviteError(
+        code === "already_member"
+          ? "That person is already in this workspace. Use Add member instead."
+          : code === "is_superadmin"
+          ? "That's the superadmin, who already has access to everything."
+          : err instanceof Error
+          ? err.message
+          : "Failed to send invitation",
+      );
     } finally {
       setInviteSubmitting(false);
     }
@@ -120,25 +145,13 @@ export default function BotMembersPage() {
     try {
       await api.revokeInvite(token);
       await refreshInvites();
-    } catch (err: any) {
-      setError(err?.message ?? "Failed to revoke");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Failed to revoke");
     }
   }
 
-  const adminEmailById = useMemo(() => {
-    const m = new Map<string, string>();
-    for (const a of allAdmins) m.set(a.id, a.email);
-    return m;
-  }, [allAdmins]);
-
-  const grantableAdmins = useMemo(() => {
-    const memberIds = new Set(members?.map((m) => m.admin_id) ?? []);
-    return allAdmins.filter((a) => !memberIds.has(a.id));
-  }, [allAdmins, members]);
-
   async function onGrant() {
     if (!grantAdminId) return;
-    setInlineError(null);
     setSubmitting(true);
     try {
       await api.grantMembership(slug, { admin_id: grantAdminId, role: grantRole });
@@ -147,83 +160,40 @@ export default function BotMembersPage() {
       setGrantRole("admin");
       await refresh();
     } catch (err: unknown) {
-      const msg =
-        err instanceof ApiError && err.status === 409
-          ? "That admin already has a membership on this bot."
+      const code = errorCode(err);
+      setError(
+        code === "not_workspace_member"
+          ? "That person isn't in this workspace. Invite them instead."
+          : err instanceof ApiError && err.status === 409
+          ? "That person already has access to this bot."
           : err instanceof Error
           ? err.message
-          : "Grant failed";
-      setError(msg);
+          : "Grant failed",
+      );
     } finally {
       setSubmitting(false);
     }
   }
 
-  async function onRoleChange(adminId: string, newRole: Role) {
+  async function onRoleChange(adminId: string, role: GrantableRole) {
     setInlineError(null);
     try {
-      await api.updateMembershipRole(slug, adminId, { role: newRole });
+      await api.updateMembershipRole(slug, adminId, { role });
       await refresh();
-      // If the active admin downgraded themselves, refresh the BotShell
-      // context so role-gated controls re-render with the new role.
-      if (members?.find((m) => m.admin_id === adminId)?.role === "owner") {
-        await refreshBot();
-      }
     } catch (err: unknown) {
-      const msg =
-        err instanceof ApiError && err.status === 409
-          ? "This bot would have no owners. Promote another owner first."
-          : err instanceof Error
-          ? err.message
-          : "Update failed";
-      setInlineError({ adminId, msg });
-      // Force a re-render so the dropdown reverts to the original value.
+      setInlineError({ adminId, msg: err instanceof Error ? err.message : "Update failed" });
       await refresh();
     }
   }
 
   async function onRevoke(adminId: string) {
-    if (!confirm("Revoke this membership?")) return;
+    if (!confirm("Remove this person's access to the bot?")) return;
     setInlineError(null);
     try {
       await api.revokeMembership(slug, adminId);
       await refresh();
     } catch (err: unknown) {
-      const msg =
-        err instanceof ApiError && err.status === 409
-          ? "This bot would have no owners. Promote another owner first."
-          : err instanceof Error
-          ? err.message
-          : "Revoke failed";
-      setInlineError({ adminId, msg });
-    }
-  }
-
-  async function onTransfer() {
-    if (!transferAdminId) return;
-    setTransferError(null);
-    setTransferring(true);
-    try {
-      const leaving = transferLeavingRole === "revoke" ? null : transferLeavingRole;
-      await api.transferBotOwnership(slug, {
-        bot_slug: slug,
-        new_owner_admin_id: transferAdminId,
-        leaving_owner_new_role: leaving,
-      });
-      setTransferOpen(false);
-      setTransferAdminId("");
-      setTransferLeavingRole("admin");
-      // Refresh both members and the BotShell context — the caller may
-      // have lost owner rights, so role-gated controls need to re-render.
-      await refresh();
-      await refreshBot();
-      if (transferLeavingRole === "revoke") {
-        router.replace("/bots");
-      }
-    } catch (err: unknown) {
-      setTransferError(err instanceof Error ? err.message : "Transfer failed");
-    } finally {
-      setTransferring(false);
+      setInlineError({ adminId, msg: err instanceof Error ? err.message : "Revoke failed" });
     }
   }
 
@@ -235,34 +205,20 @@ export default function BotMembersPage() {
           <button className="ghost" onClick={() => { refresh(); refreshInvites(); }}>
             Refresh
           </button>
-          {isOwner && (
-            <button
-              className="ghost"
-              onClick={() => setTransferOpen(true)}
-              title="Hand off ownership to another member in a single atomic step."
-            >
-              Transfer ownership…
-            </button>
+          {canManage && (
+            <button onClick={() => setGrantOpen(true)}>Add member</button>
           )}
-          {isOwner && (
-            <button onClick={() => setGrantOpen(true)} disabled={grantableAdmins.length === 0}>
-              Add member
-            </button>
-          )}
-          {isOwner && (
-            <button
-              onClick={() => setInviteOpen(true)}
-              title="Send an invitation email to someone outside the workspace."
-            >
+          {canManage && (
+            <button onClick={() => setInviteOpen(true)} title="Invite someone new to this workspace as a Bot Admin of this bot.">
               Invite by email
             </button>
           )}
         </div>
       </div>
 
-      {!isOwner && (
+      {!canManage && (
         <div className="banner advisory">
-          You can view this list. Only owners can grant, revoke, or change roles.
+          You can view this list. Only Workspace Admins can add, remove or change access.
         </div>
       )}
 
@@ -284,47 +240,45 @@ export default function BotMembersPage() {
           </thead>
           <tbody>
             {members.map((m) => {
-              const email = adminEmailById.get(m.admin_id) ?? m.admin_id;
+              const inherited = !!m.inherited;
               const showInline = inlineError?.adminId === m.admin_id;
               return (
                 <tr key={m.admin_id}>
-                  <td data-label="Email">{email}</td>
+                  <td data-label="Email">
+                    {emailOf(m)}
+                    {m.name && <div className="muted" style={{ fontSize: 12 }}>{m.name}</div>}
+                  </td>
                   <td data-label="Role">
-                    {isOwner ? (
+                    {canManage && !inherited ? (
                       <select
-                        value={m.role}
-                        onChange={(e) => onRoleChange(m.admin_id, e.target.value as Role)}
-                        style={{
-                          padding: "4px 8px",
-                          background: "var(--paper)",
-                          color: "var(--text)",
-                          border: "1px solid var(--panel-border)",
-                          borderRadius: 6,
-                        }}
+                        value={m.role === "viewer" ? "viewer" : "admin"}
+                        onChange={(e) => onRoleChange(m.admin_id, e.target.value as GrantableRole)}
+                        style={selectStyle}
                       >
                         {ROLES.map((r) => (
-                          <option key={r} value={r}>
-                            {r}
-                          </option>
+                          <option key={r} value={r}>{ROLE_LABEL[r]}</option>
                         ))}
                       </select>
                     ) : (
-                      <span className="tag">{m.role}</span>
+                      <span className="tag" title={inherited ? "Access comes from the workspace" : undefined}>
+                        {ROLE_LABEL[m.role] ?? m.role}
+                      </span>
                     )}
                   </td>
                   <td data-label="Added" className="muted" style={{ whiteSpace: "nowrap" }}>
-                    {new Date(m.created_at).toLocaleString()}
+                    {inherited ? "via workspace" : new Date(m.created_at).toLocaleString()}
                   </td>
                   <td style={{ textAlign: "right" }}>
-                    {isOwner && (
+                    {canManage && !inherited && (
                       <button className="ghost" onClick={() => onRevoke(m.admin_id)}>
-                        Revoke
+                        Remove
                       </button>
                     )}
+                    {canManage && inherited && (
+                      <Link className="ghost compact" href="/workspace/members">Manage in workspace</Link>
+                    )}
                     {showInline && inlineError && (
-                      <div className="error" style={{ marginTop: 6, fontSize: 12 }}>
-                        {inlineError.msg}
-                      </div>
+                      <div className="error" style={{ marginTop: 6, fontSize: 12 }}>{inlineError.msg}</div>
                     )}
                   </td>
                 </tr>
@@ -351,15 +305,17 @@ export default function BotMembersPage() {
                 {pendingInvites.map((inv) => (
                   <tr key={inv.token}>
                     <td data-label="Email">{inv.email}</td>
-                    <td data-label="Role"><span className="tag">{inv.role}</span></td>
+                    <td data-label="Role">
+                      <span className="tag">
+                        {inv.invite_type === "workspace_admin" ? "Workspace Admin" : ROLE_LABEL[inv.role] ?? inv.role}
+                      </span>
+                    </td>
                     <td data-label="Sent" className="muted" style={{ whiteSpace: "nowrap" }}>
                       {new Date(inv.created_at).toLocaleString()}
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      {isOwner && (
-                        <button className="ghost" onClick={() => onRevokeInvite(inv.token)}>
-                          Revoke
-                        </button>
+                      {canManage && (
+                        <button className="ghost" onClick={() => onRevokeInvite(inv.token)}>Revoke</button>
                       )}
                     </td>
                   </tr>
@@ -372,19 +328,16 @@ export default function BotMembersPage() {
 
       <Modal
         open={inviteOpen}
-        onClose={() => {
-          setInviteOpen(false);
-          setInviteResult(null);
-          setInviteError(null);
-        }}
+        onClose={() => { setInviteOpen(false); setInviteResult(null); setInviteError(null); }}
         title="Invite by email"
         size="sm"
       >
         <form onSubmit={onSendInvite}>
           <div className="modal-body">
             <p className="muted" style={{ marginTop: 0, fontSize: 13 }}>
-              The recipient receives an invitation email and clicks through to
-              accept or decline. They don&apos;t need to be an admin already.
+              The recipient gets an email, signs in, and joins this workspace as a
+              Bot Admin of this bot. To give access to several bots at once, invite
+              from the workspace&apos;s <Link href="/workspace/members">Members</Link> page.
             </p>
             <div className="field">
               <label htmlFor="invite-by-email">Email</label>
@@ -398,14 +351,14 @@ export default function BotMembersPage() {
               />
             </div>
             <div className="field">
-              <label htmlFor="invite-by-role">Role</label>
+              <label htmlFor="invite-by-role">Access</label>
               <select
                 id="invite-by-role"
                 value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value as Role)}
+                onChange={(e) => setInviteRole(e.target.value as GrantableRole)}
               >
-                <option value="admin">admin</option>
-                <option value="viewer">viewer</option>
+                <option value="admin">Bot Admin — can edit</option>
+                <option value="viewer">Viewer — read-only</option>
               </select>
             </div>
             {inviteError && <div className="error">{inviteError}</div>}
@@ -415,11 +368,7 @@ export default function BotMembersPage() {
             <button
               type="button"
               className="ghost"
-              onClick={() => {
-                setInviteOpen(false);
-                setInviteResult(null);
-                setInviteError(null);
-              }}
+              onClick={() => { setInviteOpen(false); setInviteResult(null); setInviteError(null); }}
             >
               Close
             </button>
@@ -430,45 +379,29 @@ export default function BotMembersPage() {
         </form>
       </Modal>
 
-      <Modal
-        open={grantOpen}
-        onClose={() => setGrantOpen(false)}
-        title="Add member"
-        size="sm"
-      >
+      <Modal open={grantOpen} onClose={() => setGrantOpen(false)} title="Add member" size="sm">
         <div className="modal-body">
-          {grantableAdmins.length === 0 ? (
+          {grantable.length === 0 ? (
             <p className="muted">
-              Every active admin is already on this bot. <Link href="/admins">Invite a new admin</Link> first.
+              Everyone in this workspace already has access to this bot. Use
+              Invite by email to add someone new.
             </p>
           ) : (
             <>
               <div className="field">
-                <label htmlFor="grant-admin">Admin</label>
-                <select
-                  id="grant-admin"
-                  value={grantAdminId}
-                  onChange={(e) => setGrantAdminId(e.target.value)}
-                >
-                  <option value="">— pick an admin —</option>
-                  {grantableAdmins.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.email}
-                    </option>
+                <label htmlFor="grant-admin">Workspace member</label>
+                <select id="grant-admin" value={grantAdminId} onChange={(e) => setGrantAdminId(e.target.value)}>
+                  <option value="">— pick a person —</option>
+                  {grantable.map((a) => (
+                    <option key={a.admin_id} value={a.admin_id}>{a.email}</option>
                   ))}
                 </select>
               </div>
               <div className="field">
-                <label htmlFor="grant-role">Role</label>
-                <select
-                  id="grant-role"
-                  value={grantRole}
-                  onChange={(e) => setGrantRole(e.target.value as Role)}
-                >
+                <label htmlFor="grant-role">Access</label>
+                <select id="grant-role" value={grantRole} onChange={(e) => setGrantRole(e.target.value as GrantableRole)}>
                   {ROLES.map((r) => (
-                    <option key={r} value={r}>
-                      {r}
-                    </option>
+                    <option key={r} value={r}>{ROLE_LABEL[r]}</option>
                   ))}
                 </select>
               </div>
@@ -476,77 +409,9 @@ export default function BotMembersPage() {
           )}
         </div>
         <div className="modal-footer">
-          <button className="ghost" onClick={() => setGrantOpen(false)}>
-            Cancel
-          </button>
+          <button className="ghost" onClick={() => setGrantOpen(false)}>Cancel</button>
           <button onClick={onGrant} disabled={!grantAdminId || submitting}>
             {submitting ? "Granting…" : "Grant"}
-          </button>
-        </div>
-      </Modal>
-
-      <Modal
-        open={transferOpen}
-        onClose={() => setTransferOpen(false)}
-        closeOnBackdrop={!transferring}
-        closeOnEsc={!transferring}
-        title="Transfer ownership"
-        size="md"
-      >
-        <div className="modal-body">
-          <p className="muted" style={{ fontSize: 13, marginTop: 0 }}>
-            Pick the new owner and what should happen to your role. This
-            runs as a single transaction — the bot never has zero owners,
-            and you don&apos;t need to remember to demote yourself.
-          </p>
-          <div className="field">
-            <label htmlFor="transfer-admin">New owner</label>
-            <select
-              id="transfer-admin"
-              value={transferAdminId}
-              onChange={(e) => setTransferAdminId(e.target.value)}
-            >
-              <option value="">— pick a member —</option>
-              {(members ?? [])
-                .filter((m) => m.role !== "owner" || m.admin_id !== undefined)
-                .map((m) => {
-                  const email = adminEmailById.get(m.admin_id) ?? m.admin_id;
-                  return (
-                    <option key={m.admin_id} value={m.admin_id}>
-                      {email} ({m.role})
-                    </option>
-                  );
-                })}
-            </select>
-            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-              Only existing members are listed. Grant access first if the
-              new owner isn&apos;t here.
-            </div>
-          </div>
-          <div className="field">
-            <label htmlFor="transfer-leaving">After the transfer, my role becomes</label>
-            <select
-              id="transfer-leaving"
-              value={transferLeavingRole}
-              onChange={(e) => setTransferLeavingRole(e.target.value as LeavingRole)}
-            >
-              <option value="admin">Admin — keep edit access</option>
-              <option value="viewer">Viewer — read-only access</option>
-              <option value="revoke">Revoke — leave the bot</option>
-            </select>
-          </div>
-          {transferError && <div className="error" role="alert">{transferError}</div>}
-        </div>
-        <div className="modal-footer">
-          <button
-            className="ghost"
-            onClick={() => setTransferOpen(false)}
-            disabled={transferring}
-          >
-            Cancel
-          </button>
-          <button onClick={onTransfer} disabled={!transferAdminId || transferring}>
-            {transferring ? "Transferring…" : "Transfer ownership"}
           </button>
         </div>
       </Modal>

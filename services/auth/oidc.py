@@ -295,8 +295,13 @@ class OidcProvider:
         redirect_uri: str,
         *,
         state_override: Optional[str] = None,
+        extra_params: Optional[dict] = None,
     ) -> str:
         """Build the IdP authorize URL.
+
+        ``extra_params`` adds query parameters (``login_hint`` for an
+        invited email; ``invite`` for the built-in issuer's sign-up step).
+        They never replace the core OAuth parameters.
 
         ``state_override``, when supplied, replaces ``oauth_state.state`` in
         the URL's ``state`` parameter. The route uses this to wrap its inner
@@ -332,6 +337,9 @@ class OidcProvider:
         if self._required_acr:
             # Ask the IdP for the required level; the id_token is still checked.
             params["acr_values"] = " ".join(self._required_acr)
+        for key, value in (extra_params or {}).items():
+            if value and key not in params:
+                params[key] = value
         return f"{endpoint}?{urlencode(params)}"
 
     def check_authentication_strength(self, principal: Principal) -> None:

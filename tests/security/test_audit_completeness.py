@@ -69,12 +69,13 @@ def test_workspace_audit_feed_denial_is_audited(api):
     assert [d.payload["code"] for d in _denials(admin.id)] == ["not_superadmin"]
 
 
-def test_ownership_transfer_denial_is_audited(api):
+def test_bot_admin_invite_denial_is_audited(api):
+    """A Bot Admin can't invite (only Workspace Admins and the superadmin)."""
     client, bot, login = api
     admin = login("admin")
-    r = client.post(f"/api/admin/bots/{bot.slug}/transfer-ownership",
-                    json={"bot_slug": bot.slug, "new_owner_admin_id": "x"})
-    assert (r.status_code, r.json()["detail"]) == (403, "Only owners can transfer ownership")
+    r = client.post("/api/admin/admins/invites",
+                    json={"email": "someone@example.com", "bot_slug": bot.slug, "role": "admin"})
+    assert r.status_code == 403
     assert [d.payload["code"] for d in _denials(admin.id)] == ["not_owner"]
 
 

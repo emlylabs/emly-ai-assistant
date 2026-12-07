@@ -35,10 +35,11 @@ import os
 import uuid
 
 from db.db import DB
-from models.admin_bot_memberships import AdminBotMemberships, ROLES
+from models.admin_bot_memberships import AdminBotMemberships, GRANTABLE_ROLES, ROLES
 from models.admin_users import AdminUserModel, AdminUsers
 from models.bots import Bots
-from models.pending_admins import KIND_SUPERADMIN_LEGACY, PendingAdmins
+from models.pending_admins import KIND_SUPERADMIN_LEGACY, KIND_WORKSPACE_INVITE, PendingAdmins
+from models.workspaces import WORKSPACE_ROLES, WS_ROLE_ADMIN, WS_ROLE_MEMBER, Workspaces
 from services.auth.base import AuthError, Principal
 
 log = logging.getLogger(__name__)
@@ -93,6 +94,39 @@ def _generate_admin_id() -> str:
     return f"adm-{uuid.uuid4()}"
 
 
+def grant_bot_admin(admin_id: str, bot, role: str = "admin", *, created_by: str | None = None) -> None:
+    """Grant a bot-level role and the ``member`` workspace row it needs.
+    Never downgrades an existing grant; ``owner`` is retired → ``admin``."""
+    if role == "owner":
+        role = "admin"
+    if role not in GRANTABLE_ROLES:
+        raise ValueError(f"unknown bot role: {role}")
+    if bot.workspace_id:
+        Workspaces.add_member(admin_id, bot.workspace_id, WS_ROLE_MEMBER, created_by=created_by)
+    existing = AdminBotMemberships.get(admin_id, bot.id)
+    if existing is not None:
+        if existing.role == "viewer" and role == "admin":
+            AdminBotMemberships.update_role(admin_id, bot.id, role)
+        return
+    AdminBotMemberships.grant(f"mbr-{uuid.uuid4()}", admin_id, bot.id, role)
+
+
+def apply_workspace_invite(admin_id: str, pending) -> None:
+    """Accept a ``workspace_invite`` row: workspace membership, then the
+    Bot Admin grants (bots must still be live and in that workspace)."""
+    ws_id = pending.target_workspace_id
+    role = pending.workspace_role if pending.workspace_role in WORKSPACE_ROLES else WS_ROLE_MEMBER
+    Workspaces.add_member(admin_id, ws_id, role, created_by=pending.invited_by)
+    if role == WS_ROLE_ADMIN:
+        return
+    for entry in pending.bot_assignments or []:
+        bot = Bots.get_by_id(entry.get("bot_id") or "")
+        if bot is None or bot.is_deleted or bot.workspace_id != ws_id:
+            log.warning("Skipping invite bot grant %r: bot gone or moved", entry)
+            continue
+        grant_bot_admin(admin_id, bot, entry.get("role") or "admin", created_by=pending.invited_by)
+
+
 def _apply_pending_assignments(admin_id: str, assignments: list[dict]) -> None:
     for entry in assignments:
         bot_id = entry.get("bot_id")
@@ -104,6 +138,10 @@ def _apply_pending_assignments(admin_id: str, assignments: list[dict]) -> None:
         if bot is None or getattr(bot, "is_deleted", False):
             log.warning("Skipping pending bot assignment for missing or deleted bot %s", bot_id)
             continue
+        if bot.workspace_id:
+            Workspaces.add_member(admin_id, bot.workspace_id, WS_ROLE_MEMBER)
+        if role == "owner":
+            role = "admin"
         existing = AdminBotMemberships.get(admin_id, bot_id)
         if existing is not None:
             # Already a member — accept may have happened from a stale
@@ -130,23 +168,43 @@ def invite_authority_problem(pending) -> str | None:
     legacy multi-bot invite just skips that grant. Invites with no inviter
     come from the bootstrap."""
 
+    from services.authz import is_workspace_admin
+
     inviter = None
     if pending.invited_by:
         inviter = AdminUsers.get_by_id(pending.invited_by)
         if inviter is None or not inviter.is_active:
             return "inviter_gone"
-        if pending.is_superadmin and not inviter.is_superadmin:
-            return "inviter_not_superadmin"
+        if pending.is_superadmin:
+            # Superadmin comes from bootstrap config only; no invite grants it.
+            return "superadmin_not_invitable"
+    if pending.kind == KIND_WORKSPACE_INVITE:
+        ws = Workspaces.get(pending.target_workspace_id or "")
+        if ws is None:
+            return "workspace_gone"
+        if inviter is not None and not inviter.is_superadmin:
+            # Only the superadmin invites Workspace Admins; a Workspace
+            # Admin invites Bot Admins into their own workspace.
+            if pending.workspace_role == WS_ROLE_ADMIN:
+                return "inviter_not_superadmin"
+            if not is_workspace_admin(inviter, ws.id):
+                return "inviter_not_workspace_admin"
+        if pending.workspace_role != WS_ROLE_ADMIN:
+            live = [
+                b for b in (Bots.get_by_id(e.get("bot_id") or "") for e in pending.bot_assignments or [])
+                if b is not None and not b.is_deleted and b.workspace_id == ws.id
+            ]
+            if not live:
+                return "bot_gone"
+        return None
     for entry in pending.bot_assignments or []:
         bot = Bots.get_by_id(entry.get("bot_id") or "")
         if bot is None or getattr(bot, "is_deleted", False):
             if pending.kind == KIND_SUPERADMIN_LEGACY:
                 continue  # that grant is skipped; the rest still apply
             return "bot_gone"
-        if inviter is not None and not inviter.is_superadmin:
-            membership = AdminBotMemberships.get(inviter.id, bot.id)
-            if membership is None or membership.role != "owner":
-                return "inviter_not_owner"
+        if inviter is not None and not is_workspace_admin(inviter, bot.workspace_id):
+            return "inviter_not_owner"
     return None
 
 
@@ -295,9 +353,9 @@ def resolve_or_create_admin(principal: Principal, *, record_login: bool = True) 
             )
             raise EmailNotVerified("email_not_verified")
 
-        # Promote legacy rows' ``is_superadmin`` flag straight onto the
-        # new admin so the bootstrap path keeps working.
-        becomes_superadmin = any(p.is_superadmin for p in legacy_pending)
+        # The bootstrap row (no inviter) is the only way to become the
+        # superadmin, and only while there is none (single superadmin).
+        becomes_superadmin = _is_bootstrap_superadmin(principal.email, legacy_pending)
 
         admin_id = _generate_admin_id()
         AdminUsers.insert(
@@ -342,6 +400,17 @@ def resolve_or_create_admin(principal: Principal, *, record_login: bool = True) 
         except Exception:
             pass
         return _refetch(admin_id)
+
+
+def _is_bootstrap_superadmin(email: str, legacy_pending) -> bool:
+    from services.auth.bootstrap import bootstrap_superadmin_email
+
+    if not any(p.is_superadmin and not p.invited_by for p in legacy_pending):
+        return False
+    configured = bootstrap_superadmin_email()
+    if configured and configured != (email or "").lower():
+        return False
+    return AdminUsers.count_superadmins_active() == 0
 
 
 def _refetch(admin_id: str) -> AdminUserModel:

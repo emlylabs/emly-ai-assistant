@@ -10,6 +10,9 @@ Endpoints:
 - ``GET /.well-known/jwks.json`` — public JWKS from the keystore.
 - ``GET  /api/auth/local/authorize`` — minimal HTML login form.
 - ``POST /api/auth/local/authorize`` — verify creds, mint code, redirect.
+- ``POST /api/auth/local/signup`` — invite-only account creation: an
+  invited email with no account sets a password, then signs in. Needs the
+  invitation's URL token (proof of inbox access); there is no open sign-up.
 - ``POST /api/auth/local/token`` — exchange code for access + id tokens;
   also accepts ``grant_type=refresh_token`` for BFF silent renewal.
 - ``POST /api/auth/local/logout`` — issuer-side logout. Accepts an
@@ -207,7 +210,7 @@ _AUTHORIZE_FORM_HTML = """<!doctype html>
       margin-bottom: 6px;
     }}
 
-    input[type="email"], input[type="password"] {{
+    input[type="email"], input[type="password"], input[type="text"] {{
       width: 100%;
       min-height: 38px;
       padding: 8px 12px;
@@ -266,7 +269,7 @@ _AUTHORIZE_FORM_HTML = """<!doctype html>
   <main class="card">
     <p class="eyebrow">Emly admin</p>
     <h1 style="margin-top: 8px;">{title}</h1>
-    <form method="post" action="/api/auth/local/authorize">
+    <form method="post" action="{form_action}">
       <input type="hidden" name="client_id" value="{client_id}">
       <input type="hidden" name="redirect_uri" value="{redirect_uri}">
       <input type="hidden" name="state" value="{state}">
@@ -274,6 +277,7 @@ _AUTHORIZE_FORM_HTML = """<!doctype html>
       <input type="hidden" name="code_challenge" value="{code_challenge}">
       <input type="hidden" name="code_challenge_method" value="{code_challenge_method}">
       <input type="hidden" name="scope" value="{scope}">
+      {extra_hidden}
       {fields_html}
       <button type="submit">{button_label}</button>
       {error_html}
@@ -285,7 +289,7 @@ _AUTHORIZE_FORM_HTML = """<!doctype html>
 
 
 _SIGN_IN_FIELDS = """<label for="email">Email</label>
-      <input id="email" name="email" type="email" required autofocus autocomplete="username">
+      <input id="email" name="email" type="email" required autofocus autocomplete="username" value="{email}">
       <label for="password">Password</label>
       <input id="password" name="password" type="password" required autocomplete="current-password">"""
 
@@ -303,8 +307,65 @@ _CHANGE_PASSWORD_FIELDS = """<p class="muted">You need to choose a new password 
       <input id="new_password_confirm" name="new_password_confirm" type="password" required minlength="{min_len}" autocomplete="new-password">"""
 
 
+# Invite-only account creation: shown instead of the password field when
+# the login link came from an invitation email and the invited address has
+# no account yet.
+_SIGN_UP_FIELDS = """<p class="muted">You've been invited. Create your account to continue.</p>
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" required readonly value="{email}" autocomplete="username">
+      <label for="name">Your name</label>
+      <input id="name" name="name" type="text" maxlength="255" autofocus autocomplete="name">
+      <label for="new_password">Password (at least {min_len} characters)</label>
+      <input id="new_password" name="new_password" type="password" required minlength="{min_len}" autocomplete="new-password">
+      <label for="new_password_confirm">Repeat password</label>
+      <input id="new_password_confirm" name="new_password_confirm" type="password" required minlength="{min_len}" autocomplete="new-password">"""
+
+_INVALID_INVITE = "This invitation link is no longer valid. Ask for a new invitation."
+
+
+def _open_invite(token: str | None, email: str | None = None):
+    """The pending invite behind ``token`` if it can still be used to
+    create an account (optionally for ``email``), else None."""
+    if not token or len(token) > 128:
+        return None
+    from models.pending_admins import (
+        KIND_SPACE_INVITE,
+        KIND_WORKSPACE_INVITE,
+        STATUS_PENDING,
+        PendingAdmins,
+    )
+
+    row = PendingAdmins.get_by_token(token)
+    if row is None or row.status != STATUS_PENDING:
+        return None
+    if row.kind not in (KIND_WORKSPACE_INVITE, KIND_SPACE_INVITE):
+        return None
+    if row.expires_at is not None:
+        exp = row.expires_at
+        exp = exp.astimezone(timezone.utc).replace(tzinfo=None) if exp.tzinfo else exp
+        if exp < datetime.utcnow():
+            return None
+    if email is not None and row.email.lower() != email.strip().lower():
+        return None
+    from services.auth.user_resolver import invite_authority_problem
+
+    if invite_authority_problem(row):
+        return None
+    return row
+
+
+def _needs_account(email: str) -> bool:
+    """No admin row and no password yet for this address."""
+    email = email.lower()
+    return (
+        AdminUsers.get_by_email(email) is None
+        and LocalCredentials.get(f"bootstrap:{email}") is None
+    )
+
+
 def _render_authorize_form(
-    *, params: dict, error: str | None = None, change_password_for: str | None = None
+    *, params: dict, error: str | None = None, change_password_for: str | None = None,
+    login_hint: str | None = None, signup_for: str | None = None, invite: str | None = None,
 ) -> HTMLResponse:
     """Render the local-issuer login form.
 
@@ -328,15 +389,31 @@ def _render_authorize_form(
         error_html=(
             f'<p class="err">{html_escape(error, quote=True)}</p>' if error else ""
         ),
-        title="Choose a new password" if change_password_for else "Sign in",
-        button_label="Change password and sign in" if change_password_for else "Sign in",
+        title=(
+            "Create your account" if signup_for
+            else "Choose a new password" if change_password_for else "Sign in"
+        ),
+        button_label=(
+            "Create account and sign in" if signup_for
+            else "Change password and sign in" if change_password_for else "Sign in"
+        ),
+        form_action="/api/auth/local/signup" if signup_for else "/api/auth/local/authorize",
+        extra_hidden=(
+            f'<input type="hidden" name="invite" value="{html_escape(invite, quote=True)}">'
+            if signup_for and invite else ""
+        ),
         fields_html=(
-            _CHANGE_PASSWORD_FIELDS.format(
+            _SIGN_UP_FIELDS.format(
+                email=html_escape(signup_for, quote=True),
+                min_len=min_password_length(),
+            )
+            if signup_for
+            else _CHANGE_PASSWORD_FIELDS.format(
                 email=html_escape(change_password_for, quote=True),
                 min_len=min_password_length(),
             )
             if change_password_for
-            else _SIGN_IN_FIELDS
+            else _SIGN_IN_FIELDS.format(email=html_escape(login_hint or "", quote=True))
         ),
     )
     from services.ui_csp import STATIC_PAGE_POLICY
@@ -374,7 +451,98 @@ async def authorize_get(request: Request):
         )
     except (InvalidAuthorizeRequest, UnknownClientError, InvalidRedirectUriError) as e:
         return _4xx(str(e))
-    return _render_authorize_form(params=params)
+    # Arrived from an invitation email: prefill the invited address, and
+    # offer account creation if that address has no account yet.
+    login_hint = (params.get("login_hint") or "")[:255] or None
+    invite_token = params.get("invite")
+    if invite_token:
+        row = _open_invite(invite_token)
+        if row is not None and _needs_account(row.email):
+            return _render_authorize_form(params=params, signup_for=row.email, invite=invite_token)
+        if row is not None:
+            login_hint = row.email
+    return _render_authorize_form(params=params, login_hint=login_hint)
+
+
+@router.post(
+    "/api/auth/local/signup",
+    include_in_schema=False,
+    dependencies=[Depends(rate_limit("local_signup"))],
+)
+async def signup_post(
+    request: Request,
+    client_id: str = Form(...),
+    redirect_uri: str = Form(...),
+    state: str = Form(...),
+    code_challenge: str = Form(...),
+    code_challenge_method: str = Form("S256"),
+    nonce: str | None = Form(None),
+    scope: str = Form("openid email profile"),
+    email: str = Form(...),
+    invite: str = Form(...),
+    name: str | None = Form(None),
+    new_password: str = Form(...),
+    new_password_confirm: str = Form(...),
+):
+    """Create the local account for an invited address, then sign in.
+
+    The invitation token is required and must be open and issued to this
+    exact email: the token is what proves the person can read that inbox.
+    Every invalid-invite case gets the same message. The password is
+    stored under ``bootstrap:<email>``; the first sign-in creates the
+    admin row from the invite and moves the credential onto it
+    (``user_resolver._migrate_bootstrap_credential``)."""
+    params = {
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "state": state,
+        "nonce": nonce,
+        "code_challenge": code_challenge,
+        "code_challenge_method": code_challenge_method,
+        "scope": scope,
+    }
+    try:
+        authz = parse_authorize_request(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            nonce=nonce,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            response_type="code",
+            scope=scope,
+        )
+        check_client(
+            authz,
+            configured_client_id=configured_client_id(),
+            allowed_redirect_uris=allowed_redirect_uris(request),
+        )
+    except FlowError as e:
+        return _4xx(str(e))
+
+    email = email.strip().lower()
+    row = _open_invite(invite, email)
+    if row is None or not _needs_account(email):
+        audit("auth.local.signup_failed", success=False, request=request,
+              payload={"email": email, "reason": "invalid_invite_or_existing_account"})
+        return _render_authorize_form(params=params, error=_INVALID_INVITE, login_hint=email)
+    problem = new_password_problem(new_password, new_password_confirm, current="")
+    if problem:
+        return _render_authorize_form(params=params, error=problem, signup_for=email, invite=invite)
+    clean_name = " ".join((name or "").split())[:255] or None
+    LocalCredentials.upsert(f"bootstrap:{email}", hash_password(new_password), must_change=False)
+    audit("auth.local.signup", success=True, request=request,
+          payload={"email": email, "invite_id": row.id})
+    code = issue_code(
+        code_store=get_code_store(),
+        authz=authz,
+        admin_id=email,  # ``sub`` is the lower-cased email (see authorize_post)
+        email=email,
+        email_verified=True,
+        name=clean_name,
+    )
+    redirect_url = f"{redirect_uri}?{urlencode({'code': code, 'state': state})}"
+    return RedirectResponse(redirect_url, status_code=status.HTTP_302_FOUND)
 
 
 @router.post(

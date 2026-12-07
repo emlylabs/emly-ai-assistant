@@ -29,11 +29,13 @@ def world(isolated_db):
 
     bot = Bots.insert(id=_id("bot"), slug=_id("inv"), name="Inv")
     owner = AdminUsers.insert(id=_id("adm"), email=f"{_id('o')}@x.example", is_active=True)
-    AdminBotMemberships.grant(_id("mbr"), owner.id, bot.id, "owner")
+    from tests._roles import grant_role
+
+    grant_role(owner.id, bot.id, "owner")  # Workspace Admin of the bot's workspace
     root = AdminUsers.insert(id=_id("adm"), email=f"{_id('r')}@x.example", is_active=True, is_superadmin=True)
     invitee = AdminUsers.insert(id=_id("adm"), email=f"{_id('i')}@x.example", is_active=True)
     invite = PendingAdmins.create_space_invite(email=invitee.email, invited_by=owner.id,
-                                               target_bot_id=bot.id, role="owner")
+                                               target_bot_id=bot.id, role="admin")
     current = {"admin": invitee}
     app = FastAPI()
     app.include_router(admin_admins.router, prefix="/api/admin")
@@ -53,14 +55,18 @@ def _membership(w):
 
 
 def test_valid_invite_still_works(world):
+    from models.workspaces import Workspaces
+
     assert _accept(world).status_code == 200
-    assert _membership(world).role == "owner"
+    assert _membership(world).role == "admin"
+    # The grant brings the invitee into the bot's workspace as a member.
+    assert Workspaces.get_membership(world["invitee"].id, world["bot"].workspace_id).role == "member"
 
 
 def test_inviter_demoted_voids_the_invite(world):
-    from models.admin_bot_memberships import AdminBotMemberships
+    from models.workspaces import Workspaces
 
-    AdminBotMemberships.revoke(world["owner"].id, world["bot"].id)  # no longer an owner
+    Workspaces.remove_member(world["owner"].id, world["bot"].workspace_id)  # no longer a Workspace Admin
 
     r = _accept(world)
     assert r.status_code == 410 and r.json()["detail"]["code"] == "invite_revoked"
@@ -93,11 +99,15 @@ def test_deactivating_an_admin_revokes_invites_addressed_to_them(world):
     assert PendingAdmins.get_by_id(world["invite"].id).status == "revoked"
 
 
-def test_superadmin_invite_needs_a_superadmin_inviter(isolated_db):
+@pytest.mark.parametrize("inviter_is_superadmin", [False, True])
+def test_no_invite_can_grant_superadmin(isolated_db, inviter_is_superadmin):
+    """Single superadmin: it comes from bootstrap config only, so an invite
+    carrying ``is_superadmin`` is void whoever sent it."""
     from models.admin_users import AdminUsers
     from models.pending_admins import PendingAdmins
     from services.auth.user_resolver import invite_authority_problem
 
-    plain = AdminUsers.insert(id=_id("adm"), email=f"{_id('p')}@x.example", is_active=True)
-    row = PendingAdmins.create(email="new@x.example", invited_by=plain.id, is_superadmin=True, bot_assignments=[])
-    assert invite_authority_problem(row) == "inviter_not_superadmin"
+    inviter = AdminUsers.insert(id=_id("adm"), email=f"{_id('p')}@x.example", is_active=True,
+                                is_superadmin=inviter_is_superadmin)
+    row = PendingAdmins.create(email="new@x.example", invited_by=inviter.id, is_superadmin=True, bot_assignments=[])
+    assert invite_authority_problem(row) == "superadmin_not_invitable"

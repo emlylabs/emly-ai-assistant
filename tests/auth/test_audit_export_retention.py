@@ -27,7 +27,9 @@ def env(isolated_db):
         a = AdminUsers.insert(id=f"adm-{uuid.uuid4().hex[:6]}", email=f"{uuid.uuid4().hex[:6]}@x.example",
                               is_active=True, is_superadmin=superadmin)
         if role:
-            AdminBotMemberships.grant(id=f"mbr-{uuid.uuid4()}", admin_id=a.id, bot_id=bot.id, role=role)
+            from tests._roles import grant_role
+
+            grant_role(a.id, bot.id, role)
         return a
 
     app = FastAPI()

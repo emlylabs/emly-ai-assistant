@@ -4,8 +4,9 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { Trash2 } from "lucide-react";
 import AdminShell from "@/components/AdminShell";
-import { AdminUser, WorkspaceTemplate, api } from "@/lib/api";
+import { WorkspaceTemplate, api } from "@/lib/api";
 import { relativeTime } from "@/lib/aggregations";
+import { useWorkspace } from "@/lib/workspace";
 
 /**
  * Admin-saved bot templates. The create wizard merges these with the
@@ -15,27 +16,27 @@ import { relativeTime } from "@/lib/aggregations";
  * workspace template…"); this page is mostly for review + delete.
  */
 export default function WorkspaceTemplatesPage() {
-  const [me, setMe] = useState<AdminUser | null>(null);
+  // Templates of the current workspace plus global ones (workspace_id null).
+  // Workspace Admins delete their workspace's templates; globals are the
+  // superadmin's.
+  const { workspace, isSuperadmin, isWorkspaceAdmin } = useWorkspace();
+  const workspaceId = workspace?.id ?? null;
   const [templates, setTemplates] = useState<WorkspaceTemplate[] | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    if (!workspaceId) return;
     setLoading(true);
     setError(null);
     try {
-      const [meRes, list] = await Promise.all([
-        api.me(),
-        api.listWorkspaceTemplates(),
-      ]);
-      setMe(meRes);
-      setTemplates(list);
+      setTemplates(await api.listWorkspaceTemplates(workspaceId));
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to load");
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [workspaceId]);
 
   useEffect(() => {
     refresh();
@@ -95,7 +96,10 @@ export default function WorkspaceTemplatesPage() {
               {templates.map((t) => (
                 <tr key={t.id}>
                   <td>
-                    <div style={{ fontWeight: 500 }}>{t.name}</div>
+                    <div style={{ fontWeight: 500 }}>
+                      {t.name}
+                      {!t.workspace_id && <span className="tag muted" style={{ marginLeft: 6 }}>all workspaces</span>}
+                    </div>
                     <div className="muted" style={{ fontSize: 12, fontFamily: "var(--font-mono)" }}>
                       workspace:{t.id}
                     </div>
@@ -107,7 +111,7 @@ export default function WorkspaceTemplatesPage() {
                     {relativeTime(t.created_at)}
                   </td>
                   <td>
-                    {me?.is_superadmin && (
+                    {(t.workspace_id ? isWorkspaceAdmin : isSuperadmin) && (
                       <button
                         type="button"
                         className="ghost compact"

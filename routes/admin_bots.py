@@ -9,10 +9,10 @@ Authz model:
 - Destructive routes re-check ``admin_bot_memberships`` in DB so a
   revoked admin can't keep mutating after their JWT was issued.
 
-Last-owner protection: revoking or downgrading an owner is rejected
-with HTTP 409 if it would leave the bot without an active owner. The
-membership-write helpers in ``models.admin_bot_memberships`` expose
-``count_owners`` for this check.
+Bots live in workspaces (``bots.workspace_id``). Owner-level actions
+(delete, restore, manage members) need a Workspace Admin of the bot's
+workspace or the superadmin; Bot Admins (``admin`` bot role) configure
+the bot. See ``services/authz``.
 """
 from __future__ import annotations
 
@@ -25,12 +25,19 @@ from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
-from models.admin_bot_memberships import AdminBotMemberships, ROLES
+from models.admin_bot_memberships import AdminBotMemberships, GRANTABLE_ROLES
 from models.admin_users import AdminUserModel, AdminUsers
 from models.bots import BotModel, Bots
 from services.audit import audit, audited_change
 from services.auth.dependencies import get_admin
-from services.authz import require_bot_creator, require_member, require_owner, require_writer
+from models.workspaces import DEFAULT_WORKSPACE_ID, Workspaces
+from services.authz import (
+    require_bot_creator,
+    require_member,
+    require_owner,
+    require_writer,
+    visible_bot_ids,
+)
 from services.bot_templates import get_template_config, list_templates
 from services.config_gate import check_new_config
 
@@ -53,6 +60,8 @@ class BotCreate(BaseModel):
     # access to ``source_bot_id``; files/vectors are not copied (re-embed
     # is expensive and the v1 contract is "config only — re-upload files").
     source_bot_id: Optional[str] = Field(default=None, description="Optional bot id to clone config_json from.")
+    # Workspace id or slug. Omitted → the Default workspace (older clients).
+    workspace_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class TemplateResponse(BaseModel):
@@ -80,6 +89,7 @@ class BotResponse(BaseModel):
     tags: List[str] = []
     is_default: bool = False
     default_renamed: bool = False
+    workspace_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
     deleted_at: Optional[datetime] = None
@@ -99,6 +109,11 @@ class MembershipResponse(BaseModel):
     bot_id: str
     role: str
     created_at: datetime
+    # True for Workspace Admins, listed with role ``owner``: their access
+    # comes from the workspace, so it's managed on the workspace members page.
+    inherited: bool = False
+    email: Optional[str] = None
+    name: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +131,7 @@ def _bot_to_response(bot: BotModel) -> BotResponse:
         tags=list(bot.tags or []),
         is_default=bot.is_default,
         default_renamed=bot.default_renamed,
+        workspace_id=bot.workspace_id,
         created_at=bot.created_at,
         updated_at=bot.updated_at,
         deleted_at=bot.deleted_at,
@@ -176,8 +192,11 @@ def create_bot(
     payload: BotCreate,
     admin: AdminUserModel = Depends(get_admin),
 ):
-    # C2: workspace-level permission to create bots (BOT_CREATION).
-    require_bot_creator(admin)
+    ws = Workspaces.resolve(payload.workspace_id or DEFAULT_WORKSPACE_ID)
+    if ws is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "workspace_not_found"})
+    # Superadmin, or a Workspace Admin of this workspace.
+    require_bot_creator(admin, ws.id)
     if not _SLUG_RE.match(payload.slug):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -206,6 +225,8 @@ def create_bot(
         from models.workspace_bot_templates import WorkspaceBotTemplates
         wt_id = template_id.split(":", 1)[1]
         tpl = WorkspaceBotTemplates.get_by_id(wt_id)
+        if tpl is not None and tpl.workspace_id not in (None, ws.id):
+            tpl = None  # another workspace's template
         if tpl is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -241,14 +262,11 @@ def create_bot(
         slug=payload.slug,
         name=payload.name,
         config_json=config_json,
+        workspace_id=ws.id,
     )
-    # Auto-grant the creator owner membership.
-    AdminBotMemberships.grant(
-        id=f"mbr-{uuid.uuid4()}",
-        admin_id=admin.id,
-        bot_id=bot_id,
-        role="owner",
-    )
+    # No membership row for the creator: as superadmin or Workspace Admin
+    # they already reach every bot in the workspace.
+    _SUMMARY_CACHE.clear()
     log.info(
         "Admin %s created bot id=%s slug=%s from %s",
         admin.id,
@@ -266,6 +284,7 @@ def create_bot(
             "slug": payload.slug,
             "source_bot_id": payload.source_bot_id,
             "template_id": template_id,
+            "workspace_id": ws.id,
         },
     )
     return _bot_to_response(bot)
@@ -333,20 +352,22 @@ _SUMMARY_CACHE: dict[str, tuple[float, tuple[str, ...], list[WorkspaceBotSummary
 _SUMMARY_TTL = 60.0
 
 
-def _live_bot_ids_for(admin_id: str) -> tuple[str, ...]:
-    from models.bots import Bot
+def _live_bot_ids_for(admin: AdminUserModel, workspace_id: Optional[str] = None) -> tuple[str, ...]:
+    return tuple(sorted(visible_bot_ids(admin, workspace_id)))
 
-    ids = [m.bot_id for m in AdminBotMemberships.list_for_admin(admin_id)]
-    if not ids:
-        return ()
-    rows = Bot.select(Bot.id).where(
-        Bot.id.in_(ids) & (Bot.is_deleted == False)  # noqa: E712
-    )
-    return tuple(sorted(r.id for r in rows))
+
+def _workspace_filter(workspace_id: Optional[str]) -> Optional[str]:
+    """``?workspace_id=`` (id or slug) → id; 404 for an unknown one."""
+    if not workspace_id:
+        return None
+    ws = Workspaces.resolve(workspace_id)
+    if ws is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "workspace_not_found"})
+    return ws.id
 
 
 @router.get("/bots/summary", response_model=List[WorkspaceBotSummary])
-def list_bots_summary(admin: AdminUserModel = Depends(get_admin)):
+def list_bots_summary(admin: AdminUserModel = Depends(get_admin), workspace_id: Optional[str] = None):
     """Per-bot aggregates for the workspace overview table.
 
     Phase 5 of the backend-backfill plan. Iterates the admin's bot
@@ -355,8 +376,9 @@ def list_bots_summary(admin: AdminUserModel = Depends(get_admin)):
     """
     import time as _time
 
-    cache_key = admin.id
-    live_ids = _live_bot_ids_for(admin.id)
+    ws_id = _workspace_filter(workspace_id)
+    cache_key = f"{admin.id}:{ws_id or '*'}"
+    live_ids = _live_bot_ids_for(admin, ws_id)
     cached = _SUMMARY_CACHE.get(cache_key)
     if cached and (_time.time() - cached[0]) < _SUMMARY_TTL and cached[1] == live_ids:
         return cached[2]
@@ -395,13 +417,11 @@ def list_bots_summary(admin: AdminUserModel = Depends(get_admin)):
             active_channels = sorted({c.type for c in channels if c.is_active})
         except Exception:
             active_channels = []
-        # Owner email — pick the first owner. Falls back to None if the
-        # owner row was hard-deleted (last-owner protection should make
-        # this impossible but we don't crash the summary either way).
+        # Contact email — the first Bot Admin, if any.
         owner_email = None
         try:
             for mem in AdminBotMemberships.list_for_bot(bot.id):
-                if mem.role == "owner":
+                if mem.role in ("owner", "admin"):
                     a = AdminUsers.get_by_id(mem.admin_id)
                     if a is not None:
                         owner_email = a.email
@@ -466,7 +486,8 @@ def invalidate_validation_cache(bot_id: str) -> None:
 
 
 @router.get("/bots/validation-summary", response_model=List[BotValidationCounts])
-def list_bots_validation_summary(admin: AdminUserModel = Depends(get_admin)):
+def list_bots_validation_summary(admin: AdminUserModel = Depends(get_admin),
+                                 workspace_id: Optional[str] = None):
     """One row per readable bot with error / warning / info counts.
 
     Replaces the per-row ``GET /config`` + client-side ``validateConfig``
@@ -477,12 +498,8 @@ def list_bots_validation_summary(admin: AdminUserModel = Depends(get_admin)):
     from routes.admin_bot_dashboard import _build_validation_context
     from services.config_validation import count_by_severity, validate_config
 
-    if admin.is_superadmin:
-        bots = Bots.list_active()
-    else:
-        memberships = AdminBotMemberships.list_for_admin(admin.id)
-        bot_ids = [m.bot_id for m in memberships]
-        bots = [b for b in (Bots.get_by_id(bid) for bid in bot_ids) if b is not None and not b.is_deleted]
+    ids = _live_bot_ids_for(admin, _workspace_filter(workspace_id))
+    bots = [b for b in (Bots.get_by_id(bid) for bid in ids) if b is not None and not b.is_deleted]
 
     out: List[BotValidationCounts] = []
     for bot in bots:
@@ -512,15 +529,12 @@ def list_bots_validation_summary(admin: AdminUserModel = Depends(get_admin)):
 
 
 @router.get("/bots", response_model=List[BotResponse])
-def list_bots(admin: AdminUserModel = Depends(get_admin)):
-    if admin.is_superadmin:
-        # Superadmins see every active bot regardless of explicit
-        # membership rows — `services.authz` documents this bypass.
-        bots = Bots.list_active()
-    else:
-        memberships = AdminBotMemberships.list_for_admin(admin.id)
-        bot_ids = [m.bot_id for m in memberships]
-        bots = [b for b in (Bots.get_by_id(bid) for bid in bot_ids) if b is not None]
+def list_bots(admin: AdminUserModel = Depends(get_admin), workspace_id: Optional[str] = None):
+    """Bots the admin can open, optionally in one workspace: every bot of
+    a workspace they administer, plus their Bot Admin grants."""
+    ids = _live_bot_ids_for(admin, _workspace_filter(workspace_id))
+    bots = [b for b in (Bots.get_by_id(bid) for bid in ids) if b is not None and not b.is_deleted]
+    bots.sort(key=lambda b: b.created_at)
     return [_bot_to_response(b) for b in bots]
 
 
@@ -691,12 +705,10 @@ def list_deleted_bots(admin: AdminUserModel = Depends(get_admin)):
     """
     from services.bot_purge import PURGE_GRACE
 
-    if admin.is_superadmin:
-        rows = Bots.list_deleted()
-    else:
-        memberships = AdminBotMemberships.list_for_admin(admin.id)
-        wanted = {m.bot_id for m in memberships if m.role == "owner"}
-        rows = [b for b in Bots.list_deleted() if b.id in wanted]
+    from services.authz import is_workspace_admin
+
+    # Restore is owner level: superadmin, or Workspace Admin of the bot's workspace.
+    rows = [b for b in Bots.list_deleted() if is_workspace_admin(admin, b.workspace_id)]
     out: List[DeletedBotResponse] = []
     for b in rows:
         if b.deleted_at is None:
@@ -759,13 +771,28 @@ def list_bot_admins(
 ):
     bot = _resolve_bot(slug)
     require_member(admin, bot.id)
-    rows = AdminBotMemberships.list_for_bot(bot.id)
-    return [
-        MembershipResponse(
-            admin_id=m.admin_id, bot_id=m.bot_id, role=m.role, created_at=m.created_at,
-        )
-        for m in rows
-    ]
+    out: List[MembershipResponse] = []
+    seen: set[str] = set()
+    if bot.workspace_id:
+        for wm in Workspaces.list_members(bot.workspace_id):
+            if wm.role != "admin":
+                continue
+            a = AdminUsers.get_by_id(wm.admin_id)
+            if a is None:
+                continue
+            seen.add(a.id)
+            out.append(MembershipResponse(admin_id=a.id, bot_id=bot.id, role="owner",
+                                          created_at=wm.created_at, inherited=True,
+                                          email=a.email, name=a.name))
+    for m in AdminBotMemberships.list_for_bot(bot.id):
+        if m.admin_id in seen:
+            continue
+        a = AdminUsers.get_by_id(m.admin_id)
+        out.append(MembershipResponse(
+            admin_id=m.admin_id, bot_id=m.bot_id, role="admin" if m.role == "owner" else m.role,
+            created_at=m.created_at, email=a.email if a else None, name=a.name if a else None,
+        ))
+    return out
 
 
 @router.post("/bots/{slug}/admins", response_model=MembershipResponse, status_code=status.HTTP_201_CREATED)
@@ -777,21 +804,29 @@ def grant_membership(
 ):
     bot = _resolve_bot(slug)
     _require_membership(admin, bot.id, allowed_roles=("owner",))
-    if payload.role not in ROLES:
+    if payload.role not in GRANTABLE_ROLES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown role: {payload.role}")
-    if AdminUsers.get_by_id(payload.admin_id) is None:
+    target = AdminUsers.get_by_id(payload.admin_id)
+    if target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Admin user not found")
+    if target.is_superadmin:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "is_superadmin"})
+    # A Workspace Admin can only hand bots to people already in their
+    # workspace; bringing someone new in goes through an invite.
+    if not admin.is_superadmin and (
+        not bot.workspace_id or Workspaces.get_membership(target.id, bot.workspace_id) is None
+    ):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail={"code": "not_workspace_member", "hint": "invite them instead"})
     if AdminBotMemberships.get(payload.admin_id, bot.id) is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Membership already exists")
 
     from peewee import IntegrityError
+
+    from services.auth.user_resolver import grant_bot_admin
     try:
-        m = AdminBotMemberships.grant(
-            id=f"mbr-{uuid.uuid4()}",
-            admin_id=payload.admin_id,
-            bot_id=bot.id,
-            role=payload.role,
-        )
+        grant_bot_admin(payload.admin_id, bot, payload.role, created_by=admin.id)
+        m = AdminBotMemberships.get(payload.admin_id, bot.id)
     except IntegrityError:
         # Lost a race with a concurrent grant; surface a clean 409
         # instead of letting the unique-index violation become a 500.
@@ -817,24 +852,13 @@ def update_membership_role(
 ):
     bot = _resolve_bot(slug)
     _require_membership(admin, bot.id, allowed_roles=("owner",))
-    if payload.role not in ROLES:
+    if payload.role not in GRANTABLE_ROLES:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Unknown role: {payload.role}")
 
-    # Last-owner protection: count + update inside a single transaction so two
-    # concurrent demote-owner calls can't both observe ``count == 2`` and both
-    # demote, leaving the bot ownerless.
-    from db.db import DB
-    with DB.atomic():
-        existing = AdminBotMemberships.get(admin_id, bot.id)
-        if existing is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found")
-        if existing.role == "owner" and payload.role != "owner":
-            if AdminBotMemberships.count_owners(bot.id) <= 1:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Cannot downgrade the last owner — promote another owner first",
-                )
-        AdminBotMemberships.update_role(admin_id, bot.id, payload.role)
+    existing = AdminBotMemberships.get(admin_id, bot.id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found")
+    AdminBotMemberships.update_role(admin_id, bot.id, payload.role)
     refreshed = AdminBotMemberships.get(admin_id, bot.id)
     audit(
         "membership.role_updated",
@@ -858,18 +882,10 @@ def revoke_membership(
 ):
     bot = _resolve_bot(slug)
     _require_membership(admin, bot.id, allowed_roles=("owner",))
-    # Last-owner protection: see notes on ``update_role`` above.
-    from db.db import DB
-    with DB.atomic():
-        existing = AdminBotMemberships.get(admin_id, bot.id)
-        if existing is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found")
-        if existing.role == "owner" and AdminBotMemberships.count_owners(bot.id) <= 1:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Cannot revoke the last owner — promote another owner first",
-            )
-        AdminBotMemberships.revoke(admin_id, bot.id)
+    existing = AdminBotMemberships.get(admin_id, bot.id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found")
+    AdminBotMemberships.revoke(admin_id, bot.id)
     audit(
         "membership.revoked",
         admin_id=admin.id,

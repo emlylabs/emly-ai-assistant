@@ -31,6 +31,7 @@ import {
   X,
 } from "lucide-react";
 import AdminShell from "@/components/AdminShell";
+import { useWorkspace } from "@/lib/workspace";
 import BotAvatar from "@/components/BotAvatar";
 import ChannelChip from "@/components/ChannelChip";
 import KpiCard from "@/components/KpiCard";
@@ -120,8 +121,12 @@ function BotsLandingBody() {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  // Bots are listed and created in the current workspace. Only the
+  // superadmin and that workspace's Workspace Admins create bots.
+  const { me: wsMe, workspace, isWorkspaceAdmin } = useWorkspace();
+  const workspaceId = workspace?.id ?? null;
   // null until /me answers; false hides every "create" entry point.
-  const [canCreate, setCanCreate] = useState<boolean | null>(null);
+  const canCreate: boolean | null = wsMe ? Boolean(workspace) && isWorkspaceAdmin : null;
   const [duplicateSource, setDuplicateSource] = useState<{ id: string; slug: string; name: string } | null>(null);
   const [undoSlug, setUndoSlug] = useState<string | null>(null);
   const [view, setView] = useState<ViewMode>(() => {
@@ -214,7 +219,6 @@ function BotsLandingBody() {
       .me()
       .then((u) => {
         setMe(u.id);
-        setCanCreate(u.can_create_bots !== false);
         setPins(readPinnedSlugs(u.id));
         // First-sign-in landing: if we've never marked this admin as
         // welcomed in localStorage and they have at least one membership,
@@ -237,6 +241,11 @@ function BotsLandingBody() {
   }, []);
 
   const refresh = useCallback(async () => {
+    if (!workspaceId) {
+      // No workspace yet (still loading, or this account has none).
+      if (wsMe) setRows([]);
+      return;
+    }
     setRefreshing(true);
     setError(null);
     try {
@@ -247,7 +256,7 @@ function BotsLandingBody() {
       // page still renders.
       let summary: BotSummary[] | null = null;
       try {
-        summary = await api.listBotsSummary();
+        summary = await api.listBotsSummary(workspaceId);
       } catch (err) {
         if (!(err instanceof ApiError) || err.status >= 500) {
           // Don't swallow auth errors — let them bubble.
@@ -277,7 +286,7 @@ function BotsLandingBody() {
         );
         return;
       }
-      const list = await api.listBots();
+      const list = await api.listBots(workspaceId);
       setRows(
         list.map((b) => ({
           id: b.id,
@@ -299,7 +308,7 @@ function BotsLandingBody() {
     } finally {
       setRefreshing(false);
     }
-  }, []);
+  }, [workspaceId, wsMe]);
 
   useEffect(() => {
     refresh();
@@ -316,7 +325,7 @@ function BotsLandingBody() {
     let cancelled = false;
     (async () => {
       try {
-        const summary = await api.listBotsValidationSummary();
+        const summary = await api.listBotsValidationSummary(workspaceId);
         if (cancelled) return;
         const bySlug = new Map(summary.map((s) => [s.slug, s.errors]));
         setRows((prev) =>
@@ -340,7 +349,7 @@ function BotsLandingBody() {
     // bot appeared / was removed), not on every re-render. Comparing
     // slugs keeps re-runs to actual changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rows?.map((r) => r.slug).join("|")]);
+  }, [workspaceId, rows?.map((r) => r.slug).join("|")]);
 
   // Keep filter, search, and tag in sync with the URL so admins can
   // bookmark a filtered view (`/bots?filter=live&q=acme&tag=client-foo`).
@@ -1038,8 +1047,8 @@ function BotsLandingBody() {
 
       {showCreate && canCreate === false && (
         <div className="banner warning" role="status">
-          Your role doesn&apos;t allow creating bots. Ask a workspace
-          superadmin, or an owner of a bot you work on, for access.{" "}
+          Only Workspace Admins can create bots in this workspace. Ask one
+          of them, or the superadmin, for help.{" "}
           <button className="ghost compact" onClick={() => setShowCreate(false)}>
             Dismiss
           </button>
@@ -1048,6 +1057,7 @@ function BotsLandingBody() {
 
       {showCreate && canCreate !== false && (
         <CreateBotWizard
+          workspaceId={workspaceId}
           onClose={() => setShowCreate(false)}
           onCreated={(slug, templateId) => {
             router.push(`/bots/${slug}/setup?template=${encodeURIComponent(templateId)}`);
@@ -1057,6 +1067,7 @@ function BotsLandingBody() {
 
       {duplicateSource && canCreate !== false && (
         <DuplicateBotModal
+          workspaceId={workspaceId}
           source={duplicateSource}
           onClose={() => setDuplicateSource(null)}
           onCreated={(slug) => router.push(`/bots/${slug}/dashboard`)}
@@ -1189,7 +1200,7 @@ function RowActionsMenu({
 }: {
   onConfig: () => void;
   onSettings: () => void;
-  /** Omitted when the admin may not create bots (BOT_CREATION). */
+  /** Omitted when the admin may not create bots (Workspace Admins and the superadmin can). */
   onDuplicate?: () => void;
   onDelete: () => void;
 }) {
@@ -1359,10 +1370,12 @@ function UndoDeleteToast({
  * v1 contract is "config only" so an admin who needs the knowledge base
  * re-uploads. */
 function DuplicateBotModal({
+  workspaceId,
   source,
   onClose,
   onCreated,
 }: {
+  workspaceId: string | null;
   source: { id: string; slug: string; name: string };
   onClose: () => void;
   onCreated: (slug: string) => void;
@@ -1434,6 +1447,7 @@ function DuplicateBotModal({
         slug,
         name: name.trim(),
         source_bot_id: source.id,
+        workspace_id: workspaceId ?? undefined,
       });
       onCreated(created.slug);
     } catch (err: unknown) {
@@ -1851,9 +1865,11 @@ type SlugCheck =
   | { status: "error"; message: string };
 
 function CreateBotWizard({
+  workspaceId,
   onClose,
   onCreated,
 }: {
+  workspaceId: string | null;
   onClose: () => void;
   onCreated: (slug: string, templateId: string) => void;
 }) {
@@ -1883,7 +1899,7 @@ function CreateBotWizard({
         setTemplatesError(err instanceof Error ? err.message : "Failed to load templates")
       );
     api
-      .listWorkspaceTemplates()
+      .listWorkspaceTemplates(workspaceId)
       .then((list) =>
         setWorkspaceTemplates(
           list.map((t) => ({
@@ -1895,7 +1911,7 @@ function CreateBotWizard({
         ),
       )
       .catch(() => setWorkspaceTemplates([]));
-  }, []);
+  }, [workspaceId]);
 
   useEffect(() => {
     nameRef.current?.focus();
@@ -1985,6 +2001,7 @@ function CreateBotWizard({
         slug,
         name: name.trim(),
         template_id: templateId,
+        workspace_id: workspaceId ?? undefined,
       });
       onCreated(created.slug, templateId);
     } catch (err: unknown) {

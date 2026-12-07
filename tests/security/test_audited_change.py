@@ -26,13 +26,22 @@ def _decorated():
 
 def test_the_permission_routes_are_covered():
     names = {n.rsplit(".", 1)[1] for n, _ in _decorated()}
-    for required in ("update_admin", "delete_admin", "bulk_update_admin_memberships", "transfer_bot_ownership",
-                     "accept_invite", "grant_membership", "update_membership_role", "revoke_membership",
+    names |= {n.rsplit(".", 1)[1] for n, _ in _decorated_workspaces()}
+    for required in ("update_admin", "delete_admin", "bulk_update_admin_memberships",
+                     "accept_invite", "create_workspace", "invite", "update_member", "remove_member", "grant_membership", "update_membership_role", "revoke_membership",
                      "soft_delete_bot", "bot_put_api_key", "put_workspace_settings"):
         assert required in names
 
 
-@pytest.mark.parametrize("name,fn", list(_decorated()))
+def _decorated_workspaces():
+    from routes import workspaces
+
+    for name, fn in vars(workspaces).items():
+        if callable(fn) and getattr(fn, "__audited_change__", False):
+            yield f"{workspaces.__name__}.{name}", inspect.unwrap(fn)
+
+
+@pytest.mark.parametrize("name,fn", list(_decorated()) + list(_decorated_workspaces()))
 def test_decorated_handlers_never_await(name, fn):
     tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
     assert not any(isinstance(n, ast.Await) for n in ast.walk(tree)), name
@@ -65,14 +74,14 @@ def test_failed_audit_rolls_back_the_change(isolated_db, monkeypatch):
         return real_insert(**kw)
 
     monkeypatch.setattr(AdminAuditLogs, "insert", boom)
-    r = client.patch(f"/api/admin/admins/{target.id}", json={"is_superadmin": True})
+    r = client.patch(f"/api/admin/admins/{target.id}", json={"is_active": False})
     assert r.status_code == 503
-    assert AdminUsers.get_by_id(target.id).is_superadmin is False  # nothing changed
+    assert AdminUsers.get_by_id(target.id).is_active is True  # nothing changed
 
     monkeypatch.setattr(AdminAuditLogs, "insert", real_insert)
-    r = client.patch(f"/api/admin/admins/{target.id}", json={"is_superadmin": True})
+    r = client.patch(f"/api/admin/admins/{target.id}", json={"is_active": False})
     assert r.status_code == 200
-    assert AdminUsers.get_by_id(target.id).is_superadmin is True
+    assert AdminUsers.get_by_id(target.id).is_active is False
 
 
 def test_a_refusal_keeps_its_denial_row(isolated_db):

@@ -157,13 +157,12 @@ Checklist for a production deployment. Each variable is described in full under 
 | `AUTH_OIDC_*` | Your IdP | With an external IdP set, built-in password sign-in is off in prod unless `AUTH_LOCAL_ISSUER_ENABLED=true` |
 | `AUTH_LOCAL_ISSUER_ENABLED` | Leave unset (or `false`) when you use an IdP | Avoids a second, password-based way in |
 | `AUTH_LOCAL_MIN_PASSWORD_LENGTH` | `12` or more | Applies when built-in sign-in is used; the first sign-in must replace the bootstrap password |
-| `AUTH_BOOTSTRAP_SUPERADMIN_EMAIL`, `AUTH_LOCAL_BOOTSTRAP_PASSWORD` | First boot only | A generated password is written to `$DATA_DIR/bootstrap_password.txt` (mode 0600), never to the log, and deleted after first sign-in. Once any admin exists they do nothing, so deleting the bootstrap superadmin is permanent |
+| `AUTH_BOOTSTRAP_SUPERADMIN_EMAIL`, `AUTH_LOCAL_BOOTSTRAP_PASSWORD` | `AUTH_BOOTSTRAP_SUPERADMIN_EMAIL`: the one person who should be superadmin. The password: first boot only | A generated password is written to `$DATA_DIR/bootstrap_password.txt` (mode 0600), never to the log, and deleted after first sign-in. The email is checked on every start: that account is the only superadmin, and any other superadmin is demoted to Workspace Admin of the Default workspace (audited). Pointing it at a different existing account moves superadmin to that account, so protect who can change the app's environment |
 | `AUTH_OIDC_REQUEST_OFFLINE_ACCESS`, `AUTH_OIDC_EMAIL_CLAIMS`, `AUTH_OIDC_TRUST_EMAIL_UNCONDITIONALLY` | Per your IdP (see [SSO](#external-identity-provider-sso)) | Keep `AUTH_OIDC_TRUST_EMAIL_UNCONDITIONALLY` `false`; for Entra ID set `AUTH_OIDC_TRUSTED_EMAIL_CLAIMS=upn` instead |
 | `AUTH_OIDC_REQUIRED_AMR` (or `AUTH_OIDC_REQUIRED_ACR`) | The value your IdP sends after MFA, e.g. `mfa` ([check first](#identity-provider-setup)) | Admins can't sign in without a second factor, even if a conditional-access policy is missed. Google: enforce 2-step verification at Google |
 | `AUTH_SESSION_MAX_AGE_SECONDS` | `43200` (12 h, the prod default) or your policy | Admin sessions end a fixed time after sign-in instead of refreshing for as long as a tab is open |
 | `AUTH_COOKIE_SECURE`, `AUTH_COOKIE_SAMESITE` | Leave unset | Defaults are `Secure` in prod and `SameSite=lax` |
 | `AUTH_ALLOW_BEARER` | Leave unset (off) unless a script needs the admin API | Admin APIs then accept only the session cookie |
-| `BOT_CREATION` | `writers` (default) or `superadmin` | Who may create bots |
 | `ENABLE_API_DOCS` | Leave unset | API docs stay off in prod |
 | `ALLOW_LANGSMITH_TRACING` | Leave unset | A `LANGSMITH_TRACING` / `LANGCHAIN_TRACING_V2` left in `.env` stops the app starting, so it can't silently send conversations to LangSmith |
 
@@ -249,7 +248,6 @@ Each bot has its own model, endpoint and API key, set in the setup wizard or the
 | `AUDIT_LOG_STDOUT` | Also write every audit event as one JSON line on standard output: `{"type":"emly.audit","ts":…,"id":…,"stored":true,"action":…,"success":…,"admin_id":…,"bot_id":…,"target_type":…,"target_id":…,"ip":…,"ua":…,"payload":{…}}`. Collect container output with your log pipeline and keep these lines in your SIEM, where nobody with access to the app's database can change them. The line is written even when the database row couldn't be (`"stored":false`). Same content as the audit table, so it contains admin and invitee email addresses | `false` |
 | `AUDIT_RETENTION_DAYS` | Days to keep audit log rows. A daily job (03:30 in the scheduler's time zone, Asia/Kolkata) deletes older rows and records the purge. `0` keeps them forever | `365` |
 | `WEBHOOK_DEDUPE_RETENTION_HOURS` | Hours to keep the per-event rows that stop Slack, Teams and Google Chat retries being processed twice. Deleted by the nightly data job (03:45), which also removes OTP rows a day after they expire | `24` |
-| `BOT_CREATION` | Who can create (or duplicate) bots in the workspace. `writers`: superadmins, plus anyone who is owner or admin of at least one bot (viewer-only members can't). `any`: every admin. `superadmin`: superadmins only | `writers` |
 | `WIDGET_TOKEN_TTL_SECONDS` | Lifetime of the widget token that `/widget/{ref}/init` issues | `86400` (24 h) |
 | `REQUEST_MAX_KB` | Largest request body for every route that doesn't take files (widget chat, configs, chat-platform webhooks), counted as it arrives; bigger requests get 413 before anything parses them, signed in or not. A chat message is also limited to 8,000 characters | `1024` |
 | `WIDGET_MAX_REQUEST_MB` | Largest widget form submission (`/widget/{ref}/action`, the form with all its files), counted as it arrives; bigger requests get 413 before they are stored. Each file is also checked against the bot's *Max file size*. Raise it if a bot's forms take more or larger files | `110` (two 50 MB files plus the form) |
@@ -339,6 +337,19 @@ The app includes a built-in OIDC identity provider — no external auth service 
 | `AUTH_COOKIE_SAMESITE` | SameSite for the admin session cookies. Keep `lax`: `strict` breaks the redirect back from the IdP after sign-in. CSRF is handled by an Origin check | `lax` |
 | `AUTH_SESSION_MAX_AGE_SECONDS` | How long an admin stays signed in, counted from sign-in. After it, the background refresh is refused (audited as `auth.session_expired`) and the admin signs in again; no session cookie is set to outlive it. Applies to built-in and external sign-in, and the built-in issuer refuses older refresh tokens even when presented to it directly. The last ID token stays valid until it expires (usually within the hour). `0` means no limit. Sessions with no visible admin tab already end when the ID token expires, because the UI only refreshes while a tab is visible | `43200` (12 h) when `MODE=prod`, else no limit |
 | `AUTH_LOCAL_MIN_PASSWORD_LENGTH` | Minimum length for a new built-in password. The bootstrap password, and any password flagged for change, must be replaced at first sign-in | `12` |
+| `AUTH_RATE_LOCAL_SIGNUP` | Account creation by invited people on the built-in sign-in page, per IP | `5/minute` |
+
+#### Workspaces and roles
+
+Bots and saved templates live in **workspaces**. Upgrading puts everything that already exists in a workspace called *Default*.
+
+| Role | Who | Can |
+|------|-----|-----|
+| Superadmin | Exactly one: the account of `AUTH_BOOTSTRAP_SUPERADMIN_EMAIL`. Never invited | Everything: create and delete workspaces, invite Workspace Admins and Bot Admins anywhere, platform settings, Users |
+| Workspace Admin | Invited to a workspace by the superadmin | Everything inside that workspace: create, configure and delete its bots and templates, invite Bot Admins, give them bots. Sees only the workspaces they were invited to |
+| Bot Admin | Invited to a workspace by the superadmin or one of its Workspace Admins, for chosen bots | Configure only those bots (or view them, if given read-only access) |
+
+One person can hold different roles in different workspaces. Invitations are sent from the workspace's *Members* page (several addresses at once). The email link opens the sign-in page with the address filled in. With the built-in sign-in, an invited person with no account creates one there, for that address only; with an external IdP, accounts are the IdP's business and the person signs in as usual. The invitation is accepted when they come back signed in with the invited address.
 
 To use an external IdP (Keycloak, Okta, Auth0, Entra, etc.), see the detailed [Authentication section](#authentication-details) below.
 

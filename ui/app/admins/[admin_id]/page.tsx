@@ -17,16 +17,19 @@ type Row = {
 const ROLE_OPTIONS: { value: Role | "none"; label: string }[] = [
   { value: "none", label: "No access" },
   { value: "viewer", label: "Viewer" },
-  { value: "admin", label: "Admin" },
-  { value: "owner", label: "Owner" },
+  { value: "admin", label: "Bot Admin" },
 ];
+// ``owner`` is retired: owner-level power on a bot now comes from being a
+// Workspace Admin of its workspace (granted on the workspace Members page).
+// Legacy owner rows display as Bot Admin.
 
 /**
  * Cross-bot membership matrix for one admin. Rows are bots; the role
  * picker per row replaces the per-bot Members tab dance for granting
  * access to N bots at once. All edits stage locally and commit in a
- * single bulk PUT — partial failures (last-owner protection, etc.) are
- * surfaced inline per row.
+ * single bulk PUT — partial failures are surfaced inline per row.
+ * Granting a bot also makes the person a Bot Admin member of that bot's
+ * workspace.
  */
 export default function AdminMembershipMatrixPage() {
   const pathname = usePathname();
@@ -254,14 +257,14 @@ export default function AdminMembershipMatrixPage() {
                     </td>
                     <td>
                       {r.role ? (
-                        <span className="tag">{r.role}</span>
+                        <span className="tag">{r.role === "viewer" ? "Viewer" : "Bot Admin"}</span>
                       ) : (
                         <span className="muted">—</span>
                       )}
                     </td>
                     <td>
                       <select
-                        value={desired ?? "none"}
+                        value={desired === "owner" ? "admin" : desired ?? "none"}
                         onChange={(e) => {
                           const v = e.target.value;
                           setRole(r.bot_slug, v === "none" ? null : (v as Role), r.role);

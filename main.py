@@ -40,6 +40,7 @@ from routes import (
     helpdesk_oauth,
     widget,
     workspace as workspace_routes,
+    workspaces as workspaces_routes,
 )
 from starlette.middleware.base import BaseHTTPMiddleware
 from fastapi.middleware.cors import CORSMiddleware
@@ -182,9 +183,10 @@ def _bootstrap_pending_superadmin() -> None:
     """Pre-stage the first admin from ``AUTH_BOOTSTRAP_SUPERADMIN_EMAIL``.
     See ``services.auth.bootstrap`` — a generated temporary password is
     written to a 0600 file under DATA_DIR, never logged."""
-    from services.auth.bootstrap import bootstrap_pending_superadmin
+    from services.auth.bootstrap import bootstrap_pending_superadmin, enforce_single_superadmin
 
     bootstrap_pending_superadmin()
+    enforce_single_superadmin()
 
 
 _assert_runtime_topology()
@@ -345,6 +347,7 @@ app.include_router(admin_audit.router, prefix="/api/admin", tags=["admin-audit"]
 app.include_router(admin_bot_realtime.router, prefix="/api/admin", tags=["admin-bot-realtime"])
 # Workspace-scoped admin (§6): defaults, saved templates, bulk bot actions.
 app.include_router(workspace_routes.router, prefix="/api/admin", tags=["workspace"])
+app.include_router(workspaces_routes.router, prefix="/api/admin", tags=["workspaces"])
 app.include_router(channels_route.router, prefix="", tags=["channels"])
 app.include_router(crm_oauth.router, prefix="", tags=["crm-oauth"])
 app.include_router(helpdesk_oauth.router, prefix="", tags=["helpdesk-oauth"])
@@ -710,6 +713,7 @@ _PROTECTED_UI_PREFIXES = (
     "/bots/",
     "/admins",
     "/workspace/",
+    "/workspaces",
     "/accept-invite",
     "/users",
     "/conversations",
