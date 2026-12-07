@@ -11,12 +11,14 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from integrations.common.errors import IntegrationAuthError, IntegrationError
 
-class CrmError(Exception):
+
+class CrmError(IntegrationError):
     """A CRM call failed. The message is safe to store and show to an admin."""
 
 
-class CrmAuthError(CrmError):
+class CrmAuthError(CrmError, IntegrationAuthError):
     """Token exchange or refresh failed. The message never includes a secret."""
 
 

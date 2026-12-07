@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Plus } from "lucide-react";
 import { useBot } from "@/components/BotShell";
-import { CrmConnection, api } from "@/lib/api";
+import { CrmConnection, HelpdeskConnection, api } from "@/lib/api";
 import {
   Action,
   actionsFromConfig,
@@ -36,6 +36,8 @@ export default function ActionsSection({ config, patch, writable }: Props) {
   // Connected CRMs feed the per-form "Send leads to" picker. `null` while
   // loading or when this admin can't read them; the picker says so.
   const [crmConnections, setCrmConnections] = useState<CrmConnection[] | null>(null);
+  // Same for the per-form "Open a support ticket in" picker.
+  const [helpdeskConnections, setHelpdeskConnections] = useState<HelpdeskConnection[] | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -46,6 +48,14 @@ export default function ActionsSection({ config, patch, writable }: Props) {
       })
       .catch(() => {
         if (!cancelled) setCrmConnections(null);
+      });
+    api
+      .listHelpdeskConnections(bot.slug)
+      .then((rows) => {
+        if (!cancelled) setHelpdeskConnections(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setHelpdeskConnections(null);
       });
     return () => {
       cancelled = true;
@@ -230,6 +240,7 @@ export default function ActionsSection({ config, patch, writable }: Props) {
               skillIds={skillIds}
               existingTriggerCodes={existingTriggerCodes}
               crmConnections={crmConnections}
+              helpdeskConnections={helpdeskConnections}
               botSlug={bot.slug}
               writable={writable}
               onChange={(next) => updateAt(safeIndex, () => next)}

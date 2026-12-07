@@ -35,7 +35,7 @@ NETWORK_MODULES = {
 ALLOWED = {
     "langchain_openai": {
         "agents/conversation_agent.py": "the bot's model endpoint (answers, routing, details)",
-        "services/enrichment.py": "the bot's model endpoint (enrichment)",
+        "services/llm_settings.py": "the bot's model endpoint (enrichment, support-ticket drafting)",
         "services/widget_email.py": "the bot's model endpoint (alert summary)",
         "config.py": "OPENAI_BASE_URL, only with EMBEDDING_PROVIDER=openai",
     },
@@ -47,7 +47,8 @@ ALLOWED = {
         "channels/auth/service_account_jwt.py": "Google OAuth token endpoint",
         "channels/dispatcher.py": "chat platforms",
         "channels/telegram.py": "Telegram Bot API",
-        "crm/http.py": "Zoho CRM and Salesforce",
+        "integrations/common/http.py": "Zoho CRM, Salesforce, Zendesk, Zoho Desk and Freshdesk",
+        "services/llm_models.py": "the bot's model endpoint (model list for the config picker)",
         "services/auth/oidc.py": "the external OIDC identity provider",
     },
     "requests": {

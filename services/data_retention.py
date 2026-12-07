@@ -138,6 +138,7 @@ def purge_bot_conversations(bot_id: str, days: int, *, now: Optional[datetime] =
     from models.emly_user_action import EMLYUserActions
     from models.emly_user_channel_identities import EMLYUserChannelIdentity
     from models.emly_users import EMLYUser
+    from models.helpdesk_connections import HelpdeskSessionTickets, HelpdeskTickets
     from models.otp_auth import OtpAuth
 
     cutoff = (now or datetime.utcnow()) - timedelta(days=days)
@@ -154,6 +155,10 @@ def purge_bot_conversations(bot_id: str, days: int, *, now: Optional[datetime] =
             (EMLYSession.bot_id == bot_id) & (EMLYSession.last_activity_at < cutoff)).execute()
         counts["attachments"] = EMLYFiles.delete().where(
             EMLYFiles.id.in_([fid for _, fid in old_files])).execute() if old_files else 0
+        # Which helpdesk ticket a requester's next submission notes onto.
+        counts["helpdesk_tickets"] = HelpdeskTickets.purge_older_than(bot_id, cutoff)
+        # Which ticket a chat already has, for merging form and conversation tickets.
+        counts["helpdesk_session_tickets"] = HelpdeskSessionTickets.purge_older_than(bot_id, cutoff)
 
         def remaining(model, user_col, bot_col):
             return model.select(user_col).where(bot_col == bot_id)

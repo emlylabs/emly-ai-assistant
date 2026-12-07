@@ -552,6 +552,63 @@ export type CrmConnection = {
   login_url?: string | null;
 };
 
+/** One model from the endpoint's `/models` list. */
+export type LlmModelOption = { id: string; name?: string };
+
+/** One input on a helpdesk's credential form, described by the server. */
+export type HelpdeskField = {
+  key: string;
+  label: string;
+  /** `secret` inputs are write-only and never sent back. */
+  kind: "text" | "secret" | "email" | "select";
+  required: boolean;
+  placeholder: string;
+  help: string;
+  options?: { value: string; label: string }[];
+};
+
+export type HelpdeskProviderInfo = {
+  id: string;
+  name: string;
+  /** `api_token`: saved credentials are checked at once. `oauth`: Save, then Connect. */
+  auth_type: "api_token" | "oauth";
+  fields: HelpdeskField[];
+  steps: string[];
+  requirements: string[];
+  scopes: string[];
+  /** OAuth helpdesks only. */
+  redirect_url?: string;
+};
+
+export type HelpdeskCatalog = {
+  public_base_url: string;
+  public_base_configured: boolean;
+  providers: HelpdeskProviderInfo[];
+};
+
+export type HelpdeskConnection = {
+  provider: string;
+  name: string;
+  auth_type: "api_token" | "oauth";
+  status: string;
+  subdomain: string | null;
+  account_email: string | null;
+  has_token: boolean;
+  client_id: string | null;
+  has_secret: boolean;
+  data_center: string | null;
+  /** OAuth: a sign-in has completed. */
+  authorized: boolean;
+  org_id: string | null;
+  department_id: string | null;
+  /** A form submission would reach this helpdesk now. */
+  ready: boolean;
+  expires_at: string | null;
+  last_error: string | null;
+};
+
+export type HelpdeskChoice = { id: string; name: string };
+
 export type DocumentType =
   | "web_page"
   | "document"
@@ -1600,6 +1657,14 @@ export const api = {
       `/bots/${encodeURIComponent(slug)}/api-key`,
       { api_key }
     ),
+  /** Models the endpoint offers. A blank `api_key` uses the saved key, but
+   * only when `api_endpoint` is the endpoint that key is saved for. */
+  listLlmModels: (slug: string, body: { api_endpoint?: string; api_key?: string }) =>
+    request<{ endpoint_host: string; models: LlmModelOption[] }>(
+      "POST",
+      `/bots/${encodeURIComponent(slug)}/llm/models`,
+      body
+    ),
   ragSearch: (
     slug: string,
     payload: { query: string; top_k?: number; threshold?: number }
@@ -1840,6 +1905,43 @@ export const api = {
     request<{ status: string }>(
       "DELETE",
       `/bots/${encodeURIComponent(slug)}/crm/${encodeURIComponent(provider)}`
+    ),
+
+  // -------------------------------------------------------------------------
+  // Helpdesk — per-bot Zendesk, Freshdesk and Zoho Desk. Secrets are write-only.
+  // -------------------------------------------------------------------------
+  helpdeskCatalog: () => request<HelpdeskCatalog>("GET", "/helpdesk/providers"),
+  listHelpdeskConnections: (slug: string) =>
+    request<HelpdeskConnection[]>("GET", `/bots/${encodeURIComponent(slug)}/helpdesk`),
+  saveHelpdeskCredentials: (slug: string, provider: string, body: Record<string, string | undefined>) =>
+    request<HelpdeskConnection>(
+      "PUT",
+      `/bots/${encodeURIComponent(slug)}/helpdesk/${encodeURIComponent(provider)}`,
+      body
+    ),
+  testHelpdesk: (slug: string, provider: string) =>
+    request<HelpdeskConnection>(
+      "POST",
+      `/bots/${encodeURIComponent(slug)}/helpdesk/${encodeURIComponent(provider)}/test`
+    ),
+  startHelpdeskOAuth: (slug: string, provider: string) =>
+    request<{ authorize_url: string }>(
+      "POST",
+      `/bots/${encodeURIComponent(slug)}/helpdesk/${encodeURIComponent(provider)}/oauth/start`
+    ),
+  zohoDeskOrganizations: (slug: string) =>
+    request<HelpdeskChoice[]>("GET", `/bots/${encodeURIComponent(slug)}/helpdesk/zoho_desk/organizations`),
+  zohoDeskDepartments: (slug: string, orgId: string) =>
+    request<HelpdeskChoice[]>(
+      "GET",
+      `/bots/${encodeURIComponent(slug)}/helpdesk/zoho_desk/departments?org_id=${encodeURIComponent(orgId)}`
+    ),
+  saveZohoDeskSettings: (slug: string, body: { org_id: string; department_id?: string }) =>
+    request<HelpdeskConnection>("PUT", `/bots/${encodeURIComponent(slug)}/helpdesk/zoho_desk/settings`, body),
+  disconnectHelpdesk: (slug: string, provider: string) =>
+    request<{ status: string }>(
+      "DELETE",
+      `/bots/${encodeURIComponent(slug)}/helpdesk/${encodeURIComponent(provider)}`
     ),
 };
 

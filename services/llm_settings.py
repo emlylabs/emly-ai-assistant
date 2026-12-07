@@ -254,3 +254,48 @@ def require(
     if settings.missing:
         raise LLMNotConfigured(bot_id, settings.missing)
     return settings
+
+
+def _client_fingerprint(settings: LLMSettings, kwargs: Mapping[str, Any]) -> str:
+    import hashlib
+
+    key_hash = hashlib.sha256((settings.api_key or "").encode()).hexdigest()
+    extra = ",".join(f"{k}={kwargs[k]}" for k in sorted(kwargs))
+    return "\x1f".join((settings.model or "", settings.endpoint or "", key_hash, extra))
+
+
+def cached_chat_llm(bot_id: str, cache: Dict[str, Any], **client_kwargs: Any):
+    """A ``ChatOpenAI`` for the bot's current model, endpoint and key, or None.
+
+    For background jobs (enrichment, ticket drafting). The settings are
+    resolved on every call (a row read and a decrypt, small next to the
+    model call); the client in ``cache`` is reused while they stay the same,
+    so a changed model, endpoint or key takes effect without a restart.
+    None when the bot is gone or its LLM is not fully configured.
+    """
+    try:
+        from langchain_openai import ChatOpenAI
+
+        from models.bots import Bots
+
+        bot = Bots.get_by_id(bot_id)
+        if bot is None:
+            cache.pop(bot_id, None)
+            return None
+        llm_cfg = (bot.config_json or {}).get("llm")
+        settings = resolve(bot_id, llm_cfg if isinstance(llm_cfg, Mapping) else {})
+        if settings.missing:
+            # Not cached: the admin may finish setting the bot up later.
+            cache.pop(bot_id, None)
+            log.debug("LLM not configured for bot=%s (missing %s)", bot_id, settings.missing)
+            return None
+        fingerprint = _client_fingerprint(settings, client_kwargs)
+        cached = cache.get(bot_id)
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+        llm = ChatOpenAI(**settings.chat_kwargs(), **client_kwargs)
+        cache[bot_id] = (fingerprint, llm)
+        return llm
+    except Exception:
+        log.debug("failed to construct LLM for bot=%s", bot_id, exc_info=True)
+        return None

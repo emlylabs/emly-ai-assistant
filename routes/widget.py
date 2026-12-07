@@ -128,7 +128,7 @@ class WidgetConfigResponse(BaseModel):
     surface is exposed. ``c_forms_selected`` triggers are scrubbed of
     keys the LLM/email/CRM pipeline uses (``analysis_prompt``,
     ``alert_emails``, ``trigger_prompt``, ``integration``,
-    ``crm_providers``) before
+    ``crm_providers``, ``helpdesk_providers``) before
     forwarding — the widget never needs them and they leak admin
     intent/recipients.
     """
@@ -180,6 +180,7 @@ _TRIGGER_PRIVATE_KEYS = frozenset({
     "trigger_prompt",
     "integration",
     "crm_providers",
+    "helpdesk_providers",
 })
 
 
@@ -691,6 +692,18 @@ async def widget_action(
     except Exception:
         log.exception("CRM lead sync could not be scheduled bot=%s", bot.id)
 
+    # Open a ticket in each helpdesk this form picked. Opt-in per form, off
+    # the request thread, and a helpdesk outage never fails the form.
+    try:
+        from helpdesk.dispatch import schedule_widget_ticket
+
+        schedule_widget_ticket(
+            bot.id, payload_data, user,
+            providers=_form_helpdesk_providers(bot.id, payload_data.get("form_title")),
+        )
+    except Exception:
+        log.exception("helpdesk ticket sync could not be scheduled bot=%s", bot.id)
+
     # Files are tagged with the URL-resolved bot.id, so admins of bot A
     # see them and admins of bot B don't.
     uploaded_files = await handle_file_uploads(files, user.id, bot_id=bot.id)
@@ -807,6 +820,24 @@ def _form_crm_providers(bot_id: str, form_title: Optional[str]) -> Optional[tupl
         return None
     trigger = body.get("trigger") or {}
     return selected_providers(trigger.get("crm_providers"))
+
+
+def _form_helpdesk_providers(bot_id: str, form_title: Optional[str]) -> tuple:
+    """The helpdesks this form opens tickets in, from ``trigger.helpdesk_providers``.
+
+    Opt-in: ``()`` when the form never chose, or the submission isn't one
+    of the bot's forms.
+    """
+    from helpdesk.providers import selected_helpdesks
+
+    try:
+        body = _find_form(get_config_for_bot(bot_id), form_title)
+    except LookupError:
+        return ()
+    if body is None:
+        return ()
+    trigger = body.get("trigger") or {}
+    return selected_helpdesks(trigger.get("helpdesk_providers"))
 
 
 def _form_takes_files(bot_id: str, form_title: Optional[str]) -> bool:

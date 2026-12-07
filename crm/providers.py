@@ -6,9 +6,22 @@ a request to an arbitrary server.
 """
 from __future__ import annotations
 
-import os
-import re
 from urllib.parse import urlsplit
+
+from integrations.common.hosts import HOST_LABEL as _HOST_LABEL
+from integrations.common.hosts import plain_https_host as _plain_https_host
+from integrations.common.hosts import public_base_configured, public_base_url
+from integrations.common.selection import select_known
+# Re-exported: CRM code and its tests import these Zoho platform names from here.
+from integrations.common.zoho import (  # noqa: F401
+    ZOHO_ACCOUNTS,
+    ZOHO_API_DOMAINS,
+    ZOHO_DATA_CENTERS,
+    allow_zoho_accounts,
+    allow_zoho_api_domain,
+    zoho_accounts_server,
+    zoho_api_domain_for_location,
+)
 
 ZOHO_SCOPES = (
     "ZohoCRM.modules.leads.READ",
@@ -16,34 +29,6 @@ ZOHO_SCOPES = (
     "ZohoCRM.modules.leads.UPDATE",
     "ZohoSearch.securesearch.READ",
 )
-
-# (id, label, accounts host). The client secret belongs to one data center.
-ZOHO_DATA_CENTERS = (
-    ("us", "United States", "https://accounts.zoho.com"),
-    ("eu", "European Union", "https://accounts.zoho.eu"),
-    ("in", "India", "https://accounts.zoho.in"),
-    ("au", "Australia", "https://accounts.zoho.com.au"),
-    ("jp", "Japan", "https://accounts.zoho.jp"),
-    ("ca", "Canada", "https://accounts.zohocloud.ca"),
-    ("sa", "Saudi Arabia", "https://accounts.zoho.sa"),
-    ("cn", "China", "https://accounts.zoho.com.cn"),
-)
-
-ZOHO_ACCOUNTS = {dc_id: host for dc_id, _label, host in ZOHO_DATA_CENTERS}
-
-ZOHO_API_DOMAINS = {
-    "us": "https://www.zohoapis.com",
-    "eu": "https://www.zohoapis.eu",
-    "in": "https://www.zohoapis.in",
-    "au": "https://www.zohoapis.com.au",
-    "jp": "https://www.zohoapis.jp",
-    "ca": "https://www.zohoapis.ca",
-    "sa": "https://www.zohoapis.sa",
-    "cn": "https://www.zohoapis.com.cn",
-}
-
-_ZOHO_ACCOUNT_HOSTS = {urlsplit(host).hostname for host in ZOHO_ACCOUNTS.values()}
-_ZOHO_API_HOSTS = {urlsplit(host).hostname for host in ZOHO_API_DOMAINS.values()}
 
 # Salesforce. The token response has no ``expires_in``; the access token
 # lives as long as the org's session timeout, which an admin can set as
@@ -69,7 +54,6 @@ SALESFORCE_TOKEN_SECONDS = 900
 # Required on a Lead, and the capture never asks for it.
 SALESFORCE_NO_COMPANY = "[not provided]"
 _SALESFORCE_LOGIN_HOSTS = {urlsplit(host).hostname for host in SALESFORCE_LOGIN.values()}
-_HOST_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 PROVIDERS = ("zoho", "salesforce")
 
@@ -82,35 +66,7 @@ def selected_providers(value) -> tuple | None:
     string, names the CRMs; unknown names are dropped. Any other value is
     treated as "none" so a malformed setting never widens where leads go.
     """
-    if value is None:
-        return None
-    if isinstance(value, str):
-        items = value.split(",")
-    elif isinstance(value, (list, tuple)):
-        items = value
-    else:
-        return ()
-    chosen = []
-    for item in items:
-        name = item.strip().lower() if isinstance(item, str) else ""
-        if name in PROVIDERS and name not in chosen:
-            chosen.append(name)
-    return tuple(chosen)
-
-_LOCAL_BASE = "http://localhost:8080"
-
-
-def public_base_url() -> str:
-    """The origin baked into the OAuth redirect. ``PUBLIC_BASE_URL`` wins."""
-    for key in ("PUBLIC_BASE_URL", "APP_BASE_URL"):
-        raw = (os.environ.get(key) or "").strip()
-        if raw:
-            return raw.rstrip("/")
-    return _LOCAL_BASE
-
-
-def public_base_configured() -> bool:
-    return bool((os.environ.get("PUBLIC_BASE_URL") or "").strip() or (os.environ.get("APP_BASE_URL") or "").strip())
+    return select_known(value, PROVIDERS, absent=None)
 
 
 def oauth_redirect_uri(provider: str) -> str:
@@ -128,48 +84,6 @@ def scope_string(provider: str) -> str:
     raise ValueError("unknown CRM")
 
 
-def zoho_accounts_server(data_center: str) -> str:
-    try:
-        return ZOHO_ACCOUNTS[data_center]
-    except KeyError:
-        raise ValueError("unknown Zoho data center") from None
-
-
-def zoho_api_domain_for_location(location: str) -> str:
-    try:
-        return ZOHO_API_DOMAINS[location.strip().lower()]
-    except KeyError:
-        raise ValueError("unknown Zoho location") from None
-
-
-def _known_origin(url: str, known_hosts: set, canonical: dict) -> str:
-    parsed = urlsplit((url or "").strip())
-    host = (parsed.hostname or "").lower()
-    if (
-        parsed.scheme != "https"
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-        or host not in known_hosts
-    ):
-        raise ValueError("host is not an allowlisted Zoho host")
-    for origin in canonical.values():
-        if urlsplit(origin).hostname == host:
-            return origin
-    raise ValueError("host is not an allowlisted Zoho host")
-
-
-def allow_zoho_accounts(url: str) -> str:
-    """Return the canonical accounts origin, or raise. The caller's port and path are dropped."""
-    return _known_origin(url, _ZOHO_ACCOUNT_HOSTS, ZOHO_ACCOUNTS)
-
-
-def allow_zoho_api_domain(url: str) -> str:
-    """Return the canonical API origin, or raise."""
-    return _known_origin(url, _ZOHO_API_HOSTS, ZOHO_API_DOMAINS)
-
-
 def salesforce_login_server(environment: str, login_url: str | None = None) -> str:
     """The login origin for an environment. Developer Edition uses the org's My Domain URL."""
     env = (environment or "").strip().lower()
@@ -181,29 +95,6 @@ def salesforce_login_server(environment: str, login_url: str | None = None) -> s
         return SALESFORCE_LOGIN[env]
     except KeyError:
         raise ValueError("unknown Salesforce environment") from None
-
-
-def _plain_https_host(url: str) -> str:
-    """The lowercase host of a bare https origin (a trailing ``/`` is fine), or ""."""
-    parsed = urlsplit((url or "").strip())
-    try:
-        port = parsed.port
-    except ValueError:
-        return ""
-    if (
-        parsed.scheme != "https"
-        or parsed.username
-        or parsed.password
-        or port not in (None, 443)
-        or parsed.query
-        or parsed.fragment
-        or parsed.path not in ("", "/")
-    ):
-        return ""
-    host = (parsed.hostname or "").lower()
-    if not host or not all(_HOST_LABEL.match(label) for label in host.split(".")):
-        return ""
-    return host
 
 
 def _is_my_domain(host: str) -> bool:

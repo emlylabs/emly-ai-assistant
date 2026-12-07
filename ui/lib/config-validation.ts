@@ -79,8 +79,15 @@ export function validateConfig(config: Cfg, ctx: ValidationContext = {}): Issue[
   }
 
   // Per-topic checks
+  const ticketSkills: string[] = [];
   for (const name of topicNames) {
     const t = asObj(topics[name]);
+    // Support-ticket skill: replies come from its settings, not a prompt.
+    const ticket =
+      t.ticket && typeof t.ticket === "object" && !Array.isArray(t.ticket)
+        ? (t.ticket as Record<string, unknown>)
+        : null;
+    if (ticket) ticketSkills.push(name);
     const requiresRag = Boolean(t.requires_rag);
     const skipSlotFilling = Boolean(t.skip_slot_filling);
     const slots = Array.isArray(t.slots) ? (t.slots as Record<string, unknown>[]) : [];
@@ -88,7 +95,7 @@ export function validateConfig(config: Cfg, ctx: ValidationContext = {}): Issue[
     const llmResponse = str(prompts.llm_response).trim();
 
     // R1 — empty prompt
-    if (!llmResponse) {
+    if (!llmResponse && !ticket) {
       issues.push({
         severity: "error",
         key: `R1_empty_prompt_${name}`,
@@ -119,7 +126,7 @@ export function validateConfig(config: Cfg, ctx: ValidationContext = {}): Issue[
     }
 
     // R4 — collects fields but prompt missing {filled_slots}
-    if (slots.length > 0 && llmResponse && !llmResponse.includes("{filled_slots}")) {
+    if (slots.length > 0 && llmResponse && !llmResponse.includes("{filled_slots}") && !ticket) {
       issues.push({
         severity: "warning",
         key: `R4_no_filled_slots_${name}`,
@@ -187,6 +194,37 @@ export function validateConfig(config: Cfg, ctx: ValidationContext = {}): Issue[
         message: `Action "${a.name}" sends an alert but has no recipients.`,
       });
     }
+  }
+  for (const name of ticketSkills) {
+    const ticket = asObj(asObj(topics[name]).ticket);
+    // R14 — ticket skill with no helpdesk picked
+    if (!Array.isArray(ticket.helpdesk_providers) || ticket.helpdesk_providers.length === 0) {
+      issues.push({
+        severity: "warning",
+        key: `R14_ticket_no_helpdesk_${name}`,
+        section: "topics",
+        message: `Skill "${name}" creates support tickets but no helpdesk is picked, so none will be created.`,
+      });
+    }
+    // R16 — fallback requester isn't an email
+    const fallback = str(ticket.fallback_email).trim();
+    if (fallback && !EMAIL_RE.test(fallback)) {
+      issues.push({
+        severity: "error",
+        key: `R16_ticket_bad_fallback_${name}`,
+        section: "topics",
+        message: `Skill "${name}": the fallback email "${fallback}" isn't a valid email address.`,
+      });
+    }
+  }
+  // R15 — more than one support-ticket skill
+  if (ticketSkills.length > 1) {
+    issues.push({
+      severity: "error",
+      key: "R15_multiple_ticket_skills",
+      section: "topics",
+      message: "Only one skill can create support tickets: " + ticketSkills.map((n) => `"${n}"`).join(", ") + ".",
+    });
   }
   // R10 — duplicate skill names (shouldn't happen via UI; possible via Raw JSON)
   const seenSkillNames = new Set<string>();

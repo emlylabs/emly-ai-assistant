@@ -6,13 +6,13 @@ does not start a thread.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import threading
 
 from crm.capture import lead_from_slots, lead_from_widget, looks_like_email
 from crm.contracts import CapturedLead
 from crm.facade import LeadSyncFacade
+from integrations.common.background import run_with_db
 from models.crm_connections import CrmConnections
 
 log = logging.getLogger(__name__)
@@ -57,13 +57,7 @@ def schedule_from_slots(bot_id: str, slots, source: str = "chat") -> None:
 
 
 def _run_sync(bot_id: str, lead: CapturedLead, providers: tuple | None = None) -> None:
-    from db.db import DB
-
-    DB.connect(reuse_if_open=True)
-    try:
-        asyncio.run(LeadSyncFacade().sync_bot(bot_id, lead, providers))
-    except Exception:
-        log.exception("crm lead sync failed bot=%s", bot_id)
-    finally:
-        if not DB.is_closed():
-            DB.close()
+    run_with_db(
+        lambda: LeadSyncFacade().sync_bot(bot_id, lead, providers),
+        f"crm lead sync bot={bot_id}",
+    )

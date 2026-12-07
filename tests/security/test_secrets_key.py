@@ -24,9 +24,11 @@ def clean_secret_columns(isolated_db):
     hold values encrypted under other keys. Start from a clean slate."""
     from models.bot_channels import BotChannel
     from models.bots import Bot
+    from models.helpdesk_connections import HelpdeskConnection
 
     Bot.update(api_key_encrypted=None).execute()
     BotChannel.update(credentials_encrypted=None).execute()
+    HelpdeskConnection.delete().execute()
 
 
 @pytest.fixture

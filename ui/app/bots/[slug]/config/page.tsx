@@ -8,8 +8,10 @@ import ActionsSection from "@/components/actions/ActionsSection";
 import SummaryCard from "@/components/SummaryCard";
 import ValidationPanel from "@/components/ValidationPanel";
 import WidgetPreview from "@/components/WidgetPreview";
+import ModelPicker from "@/components/ModelPicker";
 import SkillTypePicker from "@/components/skills/SkillTypePicker";
 import FieldsEditor from "@/components/skills/FieldsEditor";
+import TicketSkillEditor from "@/components/skills/TicketSkillEditor";
 import PromptEditor from "@/components/skills/PromptEditor";
 import {
   ApiError,
@@ -22,7 +24,7 @@ import {
 } from "@/lib/api";
 import { validateConfig } from "@/lib/config-validation";
 import { GLOBAL_PROMPT_DEFAULTS } from "@/lib/defaults";
-import { applyType, inferType } from "@/lib/skill-types";
+import { TICKET_EMAIL_SLOT, applyType, defaultTicketSettings, inferType } from "@/lib/skill-types";
 import { relativeTime } from "@/lib/aggregations";
 
 type TabId = "identity" | "widget" | "topics" | "forms" | "llm" | "rag" | "limits" | "raw" | "history";
@@ -1709,6 +1711,11 @@ function TopicEditor({
 }) {
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(name);
+  const skillType = inferType({
+    requires_rag: Boolean(topic.requires_rag),
+    skip_slot_filling: Boolean(topic.skip_slot_filling),
+    ticket: Boolean(topic.ticket),
+  });
   return (
     <div className="card">
       <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
@@ -1775,12 +1782,21 @@ function TopicEditor({
       <div className="field" style={{ marginTop: 16 }}>
         <label style={{ display: "block", marginBottom: 8 }}>Skill type</label>
         <SkillTypePicker
-          value={inferType({
-            requires_rag: Boolean(topic.requires_rag),
-            skip_slot_filling: Boolean(topic.skip_slot_filling),
-          })}
+          value={skillType}
           onChange={(type) => {
             const flags = applyType(type);
+            if (type === "support_ticket") {
+              onChange((t) => {
+                const slots: any[] = Array.isArray(t.slots) ? t.slots : [];
+                return {
+                  ...t,
+                  ...flags,
+                  ticket: t.ticket ?? defaultTicketSettings(),
+                  slots: slots.some((s) => s?.name === "email") ? slots : [TICKET_EMAIL_SLOT, ...slots],
+                };
+              });
+              return;
+            }
             const slotCount = Array.isArray(topic.slots) ? topic.slots.length : 0;
             // Warn when switching away from a "collects info" mode while
             // fields exist — they stay in the config but stop being asked.
@@ -1794,12 +1810,21 @@ function TopicEditor({
               );
               if (!ok) return;
             }
-            onChange((t) => ({ ...t, ...flags }));
+            onChange((t) => {
+              const { ticket: _dropped, ...rest } = t;
+              return { ...rest, ...flags };
+            });
           }}
           disabled={!writable}
         />
       </div>
 
+      {skillType === "support_ticket" ? (
+        <div style={{ marginTop: 16 }}>
+          <TicketSkillEditor topic={topic} onChange={onChange} writable={writable} />
+        </div>
+      ) : (
+        <>
       <div className="field" style={{ marginTop: 16 }}>
         <FieldsEditor
           slots={topic.slots ?? []}
@@ -1823,6 +1848,8 @@ function TopicEditor({
           slots={topic.slots ?? []}
         />
       </div>
+        </>
+      )}
     </div>
   );
 }
@@ -1923,22 +1950,6 @@ function LLMSection({
         has a model, an endpoint and an API key.
       </p>
       <div className="field">
-        <label htmlFor="cfg-model">Model</label>
-        <input
-          id="cfg-model"
-          type="text"
-          placeholder="e.g. gpt-4o-mini"
-          value={llm.model ?? ""}
-          onChange={(e) => patchPath(["llm", "model"], e.target.value || undefined)}
-          disabled={!writable}
-        />
-        <DeploymentDefaultHint
-          hasDefault={deploymentDefaults?.model}
-          what="model"
-          blank={!llm.model}
-        />
-      </div>
-      <div className="field">
         <label htmlFor="cfg-endpoint">API endpoint</label>
         <input
           id="cfg-endpoint"
@@ -1954,6 +1965,23 @@ function LLMSection({
           blank={!llm.api_endpoint}
         />
       </div>
+      <ModelPicker
+        slug={slug}
+        model={llm.model ?? ""}
+        endpoint={llm.api_endpoint ?? ""}
+        keyDraft={keyDraft}
+        hasKey={hasKey}
+        hasDeploymentEndpoint={Boolean(deploymentDefaults?.endpoint)}
+        hasDeploymentKey={Boolean(deploymentDefaults?.apiKey)}
+        writable={writable}
+        onChange={(value) => patchPath(["llm", "model"], value)}
+      >
+        <DeploymentDefaultHint
+          hasDefault={deploymentDefaults?.model}
+          what="model"
+          blank={!llm.model}
+        />
+      </ModelPicker>
       <div className="field">
         <label>
           Temperature

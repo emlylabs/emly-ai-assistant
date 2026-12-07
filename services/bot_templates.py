@@ -148,6 +148,51 @@ def _internal_kb_config(slug: str, name: str) -> Dict[str, Any]:
     }
 
 
+def _support_ticket_config(slug: str, name: str) -> Dict[str, Any]:
+    """Support FAQ plus a "Create support ticket" skill.
+
+    The bot answers from the docs and, when it fits, offers a ticket. If the
+    visitor says yes it takes their email and files an AI-written ticket in
+    the helpdesks picked on the skill: Closed when the answer solved the
+    problem, Open otherwise.
+    """
+    config = _support_faq_config(slug, name)
+    config["topics"]["support_ticket"] = {
+        "name": "support_ticket",
+        "description": "Create a support ticket for the customer when they ask for one or accept the offer.",
+        "requires_rag": False,
+        "skip_slot_filling": False,
+        "slots": [
+            {
+                "name": "email",
+                "slot_type": "email",
+                "required": True,
+                "description": "the email address the support team should reply to",
+                "prompt_template": "Sure. What email address should our support team reply to?",
+            },
+        ],
+        "prompts": {"llm_response": ""},
+        "ticket": {
+            "helpdesk_providers": [],
+            "offer_text": "Would you like me to create a support ticket for this?",
+            "offer_when": (
+                "After you have answered a customer's support question or problem, or when you cannot "
+                "solve it, offer to create a support ticket. Never offer one for greetings, small talk "
+                "or sales questions."
+            ),
+            "ticket_prompt": (
+                "Write a support ticket for our support team from this conversation. Subject: one line "
+                "describing the customer's problem. Description: what the customer needed, the details they "
+                "gave (product, order number, error message), what the assistant suggested, and whether it worked."
+            ),
+            "include_transcript": True,
+            "fallback_email": "",
+            "confirmation": "Thanks! I've passed this to our support team. You'll hear back at {email}.",
+        },
+    }
+    return config
+
+
 def _blank_config(slug: str, name: str) -> Dict[str, Any]:
     return {
         "schema_version": 1,
@@ -171,6 +216,15 @@ _TEMPLATES: Dict[str, Template] = {
             preview_topics=["support"],
         ),
         build_config=_support_faq_config,
+    ),
+    "support-tickets": Template(
+        preview=TemplatePreview(
+            id="support-tickets",
+            name="Support with tickets",
+            description="Answers from your docs and, when the customer agrees, files a support ticket in Zendesk, Freshdesk or Zoho Desk.",
+            preview_topics=["support", "support_ticket"],
+        ),
+        build_config=_support_ticket_config,
     ),
     "lead-capture": Template(
         preview=TemplatePreview(

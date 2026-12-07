@@ -11,7 +11,10 @@ Rotation procedure:
    (30 days by default) so returning widget visitors keep their identity and
    in-flight admin refresh cookies stay valid; then remove it.
 
-Covers ``bots.api_key_encrypted`` and ``bot_channel.credentials_encrypted``.
+Covers ``bots.api_key_encrypted``, ``bot_channel.credentials_encrypted`` and
+the sealed columns of ``helpdesk_connection``. Rotating the key also changes
+the keyed hash in ``helpdesk_ticket``, so each requester's next helpdesk
+submission opens a fresh ticket instead of noting onto the old one.
 Exit status is 1 if any value could not be decrypted with the configured
 keys (those rows are left untouched and listed).
 """
@@ -30,6 +33,7 @@ def rotate_all(*, dry_run: bool = False) -> dict:
 
     from models.bot_channels import BotChannel
     from models.bots import Bot
+    from models.helpdesk_connections import HelpdeskConnection
     from services.secrets import reset_for_tests, rotate, validate_configuration
 
     validate_configuration()
@@ -38,6 +42,10 @@ def rotate_all(*, dry_run: bool = False) -> dict:
     targets = (
         ("bots.api_key_encrypted", Bot, "api_key_encrypted"),
         ("bot_channel.credentials_encrypted", BotChannel, "credentials_encrypted"),
+        ("helpdesk_connection.api_token_encrypted", HelpdeskConnection, "api_token_encrypted"),
+        ("helpdesk_connection.client_secret_encrypted", HelpdeskConnection, "client_secret_encrypted"),
+        ("helpdesk_connection.access_token_encrypted", HelpdeskConnection, "access_token_encrypted"),
+        ("helpdesk_connection.refresh_token_encrypted", HelpdeskConnection, "refresh_token_encrypted"),
     )
     report: dict = {"rotated": 0, "failed": []}
     for label, model, column in targets:
