@@ -185,3 +185,44 @@ def test_login_redirect_carries_invite_hints(invite, monkeypatch, embedded):
     assert ("invite" in params) is embedded
     assert auth_routes._invite_login_params("/bots") == {}
     assert auth_routes._invite_login_params("/accept-invite?token=nope") == {}
+
+
+@pytest.mark.parametrize("query", [
+    "token=abc_DEF-123",
+    "token=abc&ws=default",
+])
+def test_signed_out_invite_link_keeps_token_through_login_redirect(query, monkeypatch):
+    """The email link hits the UI catch-all signed out; the redirect to
+    login must keep ``?token=`` or the sign-in page can't offer
+    "Create your account" (regression: only the path was kept)."""
+    from starlette.requests import Request
+
+    import main
+    from routes.auth import _is_safe_return_to
+
+    monkeypatch.setenv("APP_BASE_URL", "https://app.example")
+    request = Request({
+        "type": "http", "method": "GET", "scheme": "https", "server": ("app.example", 443),
+        "path": "/accept-invite", "query_string": query.encode(), "headers": [],
+    })
+    url = urlparse(main._login_redirect_target(request))
+    assert (url.scheme, url.netloc, url.path) == ("https", "app.example", "/api/admin/auth/login")
+    params = parse_qs(url.query)
+    assert list(params) == ["return_to"]  # nothing leaked out of return_to
+    assert params["return_to"] == [f"/accept-invite?{query}"]
+    assert _is_safe_return_to(params["return_to"][0])
+
+
+def test_login_redirect_without_query_is_unchanged(monkeypatch):
+    from starlette.requests import Request
+
+    import main
+
+    monkeypatch.setenv("APP_BASE_URL", "https://app.example")
+    request = Request({
+        "type": "http", "method": "GET", "scheme": "https", "server": ("app.example", 443),
+        "path": "/bots/abc/config", "query_string": b"", "headers": [],
+    })
+    assert main._login_redirect_target(request) == (
+        "https://app.example/api/admin/auth/login?return_to=/bots/abc/config"
+    )

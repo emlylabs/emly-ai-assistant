@@ -751,12 +751,21 @@ def _login_redirect_target(request: Request) -> str:
     callback (or its host-relative post-login redirect) lands the user
     back where they started. ``urlparse`` guards against any future
     operator who tries to inject an offsite target.
+
+    The query string is kept: an invitation link is
+    ``/accept-invite?token=…`` and the login page needs that token to
+    offer an invitee "Create your account" (and to come back to the
+    invitation afterwards). The whole target is percent-encoded so its
+    ``&``/``=`` stay inside ``return_to``; ``/auth/login`` re-validates it
+    with ``_is_safe_return_to``.
     """
     app_base = _app_base_url_from_request(request)
     raw = request.url.path
     if not raw.startswith("/") or raw.startswith("//"):
         return f"{app_base}/api/admin/auth/login"
-    return f"{app_base}/api/admin/auth/login?return_to={urllib.parse.quote(raw, safe='/?&=')}"
+    query = request.url.query
+    target = f"{raw}?{query}" if query else raw
+    return f"{app_base}/api/admin/auth/login?return_to={urllib.parse.quote(target, safe='/')}"
 
 
 def _app_base_url_from_request(request: Request) -> str:
