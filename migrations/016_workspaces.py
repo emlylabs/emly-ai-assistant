@@ -16,15 +16,54 @@ workspace. Bot ``owner`` memberships become ``admin`` (Bot Admin): the
 bot-level owner role is retired, Workspace Admins now hold that power.
 Every admin with a bot membership gets a ``member`` row in Default.
 
+Deliberate: former owners are NOT made Workspace Admins of Default. That
+would hand them every other bot in Default too. They keep editing their
+own bots but lose invite, member management, delete/restore and bot
+creation until the superadmin promotes them (Workspaces → Members). Each
+downgraded account is logged (ids only) so operators can follow up.
+
+Shares the 016 prefix with ``016_helpdesk_session_tickets``; that is
+fine (peewee_migrate orders by full name and the two touch different
+tables). It can't be renamed: peewee_migrate re-reads every applied
+migration file, so databases that already ran ``016_workspaces`` would
+fail to start.
+
 Raw SQL throughout, like 008, so SQLite and Postgres behave the same.
 """
+import logging
+
 import peewee as pw
 from peewee_migrate import Migrator
 
 DEFAULT_WORKSPACE_ID = "ws-default"
 
+log = logging.getLogger(__name__)
+
+
+def _log_owner_downgrades(database: pw.Database) -> None:
+    try:
+        rows = database.execute_sql(
+            "SELECT m.admin_id, COUNT(*) FROM admin_bot_membership m "
+            "JOIN admin_user a ON a.id = m.admin_id "
+            "WHERE m.role = 'owner' AND a.is_superadmin = %s GROUP BY m.admin_id" % database.param,
+            (False,),
+        ).fetchall()
+    except Exception:
+        log.exception("[016_workspaces] could not list bot owners before the upgrade")
+        return
+    for admin_id, bots in rows:
+        log.warning(
+            "[016_workspaces] admin %s owned %d bot(s); now Bot Admin of them in the Default "
+            "workspace. Promote to Workspace Admin from Workspaces > Members if they should "
+            "keep inviting, managing members, deleting or creating bots.", admin_id, bots,
+        )
+    if rows:
+        log.warning("[016_workspaces] %d former bot owner(s) downgraded to Bot Admin", len(rows))
+
 
 def migrate(migrator: Migrator, database: pw.Database, *, fake=False):
+    if not fake:
+        _log_owner_downgrades(database)
     migrator.sql(
         'CREATE TABLE IF NOT EXISTS "workspace" ('
         '"id" VARCHAR(64) NOT NULL PRIMARY KEY, '

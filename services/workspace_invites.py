@@ -54,7 +54,7 @@ class InviteError(Exception):
 @dataclass
 class InviteOutcome:
     email: str
-    # invited | updated | already_member | is_superadmin | invalid
+    # invited | updated | already_member | already_invited | is_superadmin | invalid
     status: str
     pending: Optional[PendingAdminModel] = None
     email_queued: bool = False
@@ -152,9 +152,14 @@ def invite_one(*, inviter: AdminUserModel, workspace: WorkspaceModel, email: str
          if p.target_workspace_id == workspace.id),
         None,
     )
+    if existing is not None and existing.workspace_role == WS_ROLE_ADMIN and not inviter.is_superadmin:
+        # The superadmin already invited them as Workspace Admin; a
+        # Workspace Admin can't rewrite that into a Bot Admin invite.
+        return InviteOutcome(email=email, status="already_invited")
     if existing is not None:
         pending = PendingAdmins.update_workspace_invite(
-            existing.id, workspace_role=ws_role, bot_assignments=grants, expires_at=_ttl_expiry())
+            existing.id, invited_by=inviter.id, workspace_role=ws_role, bot_assignments=grants,
+            expires_at=_ttl_expiry())
         status = "updated"
     else:
         pending = PendingAdmins.create_workspace_invite(

@@ -116,13 +116,14 @@ class WorkspacesTable:
         return self.get(ws_id)  # type: ignore[return-value]
 
     def ensure_default(self) -> WorkspaceModel:
-        """The Default workspace (created by migration 015). Recreated if a
+        """The Default workspace (created by migration 016_workspaces). Recreated if a
         test or an operator removed it, since ``Bots.insert`` falls back to it."""
         found = self.get(DEFAULT_WORKSPACE_ID)
         if found is not None:
             return found
         try:
-            return self.create(id=DEFAULT_WORKSPACE_ID, slug="default", name="Default")
+            with self.db.atomic():  # savepoint: a lost race mustn't abort the caller's transaction
+                return self.create(id=DEFAULT_WORKSPACE_ID, slug="default", name="Default")
         except IntegrityError:
             return self.get_including_deleted(DEFAULT_WORKSPACE_ID)  # type: ignore[return-value]
 
@@ -160,12 +161,30 @@ class WorkspacesTable:
         return Workspace.update(name=name, updated_at=datetime.utcnow()).where(
             Workspace.id == ws_id).execute() > 0
 
+    def lock_live(self, ws_id: str) -> bool:
+        """Lock the workspace row for the rest of the current transaction
+        and say whether it is live. A no-op UPDATE takes the lock on both
+        Postgres (row lock) and SQLite (write lock), which ``FOR UPDATE``
+        can't. Bot creation and workspace deletion both call this first,
+        so neither can act on a stale view of the other."""
+        return Workspace.update(updated_at=Workspace.updated_at).where(
+            (Workspace.id == ws_id) & Workspace.deleted_at.is_null()).execute() > 0
+
     def soft_delete(self, ws_id: str) -> bool:
+        """Mark deleted, and drop its memberships and every bot grant on
+        its bots (soft-deleted ones included, so nothing comes back if one
+        is restored by mistake)."""
+        from models.admin_bot_memberships import AdminBotMembership
+        from models.bots import Bot
+
         with self.db.atomic():
             rows = Workspace.update(deleted_at=datetime.utcnow(), updated_at=datetime.utcnow()).where(
                 (Workspace.id == ws_id) & Workspace.deleted_at.is_null()).execute()
             if rows:
                 WorkspaceMembership.delete().where(WorkspaceMembership.workspace == ws_id).execute()
+                bot_ids = [b.id for b in Bot.select(Bot.id).where(Bot.workspace_id == ws_id)]
+                if bot_ids:
+                    AdminBotMembership.delete().where(AdminBotMembership.bot.in_(bot_ids)).execute()
         return rows > 0
 
     # ---- memberships ----
@@ -203,11 +222,16 @@ class WorkspacesTable:
             return existing
         now = datetime.utcnow()
         try:
-            WorkspaceMembership.create(id=f"wsm-{uuid.uuid4()}", admin=admin_id, workspace=ws_id,
-                                       role=role, created_by=created_by,
-                                       created_at=now, updated_at=now)
+            # Savepoint: on Postgres a failed INSERT aborts the enclosing
+            # transaction unless it is rolled back to a savepoint.
+            with self.db.atomic():
+                WorkspaceMembership.create(id=f"wsm-{uuid.uuid4()}", admin=admin_id, workspace=ws_id,
+                                           role=role, created_by=created_by,
+                                           created_at=now, updated_at=now)
         except IntegrityError:
-            pass  # lost a race with a concurrent add; the row exists
+            existing = self.get_membership(admin_id, ws_id)  # lost a race; the row exists
+            if existing is not None and existing.role != role and role == WS_ROLE_ADMIN:
+                self.set_role(admin_id, ws_id, role)
         return self.get_membership(admin_id, ws_id)  # type: ignore[return-value]
 
     def set_role(self, admin_id: str, ws_id: str, role: str) -> bool:

@@ -385,3 +385,204 @@ def test_only_bootstrap_pending_row_makes_a_superadmin(isolated_db, monkeypatch)
     second = resolve_or_create_admin(Principal(issuer="https://idp", subject="s2", email="other@x.example",
                                                email_verified=True, name=None, raw_claims={}))
     assert second.is_superadmin is False
+
+
+# ------------------------------------------------------------ review fixes (PR #32)
+
+
+def _walk(obj):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield k, v
+            yield from _walk(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from _walk(v)
+
+
+def test_invite_tokens_never_reach_senders(world, monkeypatch):
+    """Finding 1: senders, Workspace Admins and viewers never get an
+    invitation's token or link: only the invitee, by email."""
+    from models.admin_users import AdminUsers
+    from models.pending_admins import PendingAdmins
+    from services.auth.user_resolver import grant_bot_admin
+
+    w = world
+    email = f"{_u('tok')}@x.example"
+    responses = [_invite(w, "wa", emails=[email], bots=["a1", "a2"]).json()]
+    token = _token(email)
+    responses.append(w["as_"](w["wa"]).get(f"/api/admin/workspaces/{w['A'].id}/members").json())
+    responses.append(w["as_"](w["root"]).get("/api/admin/admins").json())
+    responses.append(w["as_"](w["wa"]).get(f"/api/admin/admins/invites/for-bot/{w['a1'].slug}").json())
+    responses.append(w["as_"](w["wa"]).post("/api/admin/admins/invites", json={
+        "email": f"{_u('one')}@x.example", "bot_slug": w["a1"].slug, "role": "viewer"}).json())
+    (row,) = PendingAdmins.list_pending_for_email(email)
+    responses.append(w["as_"](w["wa"]).post(
+        f"/api/admin/workspaces/{w['A'].id}/invites/{row.id}/resend").json())
+    for body in responses:
+        keys = {k for k, _ in _walk(body)}
+        assert "token" not in keys and "invite_url" not in keys, body
+        assert token not in str(body)
+
+    # A viewer of a1 can't list the bot's invitations at all.
+    viewer = AdminUsers.insert(id=_u("adm"), email=f"{_u('v')}@x.example", is_active=True)
+    grant_bot_admin(viewer.id, w["a1"], "viewer")
+    assert w["as_"](viewer).get(f"/api/admin/admins/invites/for-bot/{w['a1'].slug}").status_code == 403
+
+
+def test_senders_revoke_by_id_not_token(world):
+    from models.pending_admins import PendingAdmins
+
+    w = world
+    email = f"{_u('rv')}@x.example"
+    _invite(w, "wa", emails=[email])
+    (row,) = PendingAdmins.list_pending_for_email(email)
+    assert w["as_"](w["wa"]).delete(f"/api/admin/admins/invites/{row.token}").status_code == 404
+    assert w["as_"](w["ba"]).delete(f"/api/admin/admins/invites/{row.id}").status_code == 403
+    assert w["as_"](w["wa"]).delete(f"/api/admin/admins/invites/{row.id}").status_code == 204
+    assert PendingAdmins.get_by_id(row.id).status == "revoked"
+
+
+def test_reinvite_takes_the_new_inviters_authority(world):
+    """Finding 3: a superadmin re-inviting a Workspace Admin's Bot Admin
+    invite as Workspace Admin becomes the inviter, so the invite isn't
+    voided as 'inviter_not_superadmin'; the old link stops working."""
+    from models.pending_admins import PendingAdmins
+    from models.workspaces import Workspaces
+    from services.auth.user_resolver import invite_authority_problem
+
+    w = world
+    email = f"{_u('up')}@x.example"
+    _invite(w, "wa", emails=[email])
+    old_token = _token(email)
+    r = _invite(w, "root", role="admin", bots=[], emails=[email])
+    assert r.json()["results"][0]["status"] == "updated"
+    (row,) = PendingAdmins.list_pending_for_email(email)
+    assert row.invited_by == w["root"].id and row.workspace_role == "admin"
+    assert row.token != old_token and invite_authority_problem(row) is None
+    assert _accept_as(w, email, old_token)[0].status_code == 404
+    r, person = _accept_as(w, email, row.token)
+    assert r.status_code == 200, r.text
+    assert Workspaces.get_membership(person.id, w["A"].id).role == "admin"
+
+
+def test_workspace_admin_cannot_rewrite_a_superadmin_invite(world):
+    from models.pending_admins import PendingAdmins
+
+    w = world
+    email = f"{_u('keep')}@x.example"
+    _invite(w, "root", role="admin", bots=[], emails=[email])
+    (before,) = PendingAdmins.list_pending_for_email(email)
+    r = _invite(w, "wa", emails=[email])
+    assert r.json()["results"][0]["status"] == "already_invited"
+    (after,) = PendingAdmins.list_pending_for_email(email)
+    assert (after.invited_by, after.workspace_role, after.token) == (
+        before.invited_by, before.workspace_role, before.token)
+
+
+def test_enforce_single_superadmin_keeps_superadmins_when_configured_one_is_disabled(
+        isolated_db, monkeypatch):
+    """Finding 5: a disabled configured account must not cost everyone
+    else their superadmin rights."""
+    from models.admin_users import AdminUsers
+    from services.auth.bootstrap import enforce_single_superadmin
+
+    AdminUsers.insert(id=_u("adm"), email="off@x.example", is_active=False, is_superadmin=True)
+    other = AdminUsers.insert(id=_u("adm"), email="other@x.example", is_active=True, is_superadmin=True)
+    monkeypatch.setenv("AUTH_BOOTSTRAP_SUPERADMIN_EMAIL", "off@x.example")
+    enforce_single_superadmin()
+    assert AdminUsers.get_by_id(other.id).is_superadmin is True
+
+
+def test_bot_in_a_deleted_workspace_cant_be_restored_or_keep_grants(world):
+    from models.admin_bot_memberships import AdminBotMemberships
+    from models.bots import Bots
+
+    w = world
+    root = w["as_"](w["root"])
+    assert root.delete(f"/api/admin/bots/{w['b1'].slug}").status_code in (200, 202, 204)
+    assert AdminBotMemberships.get(w["mixed"].id, w["b1"].id) is not None  # grant still there
+    assert root.delete(f"/api/admin/workspaces/{w['B'].id}").status_code == 204
+    assert AdminBotMemberships.get(w["mixed"].id, w["b1"].id) is None  # dropped with the workspace
+    r = root.post(f"/api/admin/bots/{w['b1'].slug}/restore")
+    assert r.status_code == 409 and r.json()["detail"]["code"] == "workspace_deleted"
+    assert Bots.get_by_id(w["b1"].id).is_deleted
+
+
+def test_lock_live_refuses_a_deleted_workspace(world):
+    from db.db import DB
+    from models.workspaces import Workspaces
+
+    w = world
+    with DB.atomic():
+        assert Workspaces.lock_live(w["A"].id) is True
+    for b in ("b1",):
+        w["as_"](w["root"]).delete(f"/api/admin/bots/{w[b].slug}")
+    w["as_"](w["root"]).delete(f"/api/admin/workspaces/{w['B'].id}")
+    with DB.atomic():
+        assert Workspaces.lock_live(w["B"].id) is False
+
+
+def test_add_member_survives_losing_the_insert_race(world, monkeypatch):
+    """Lower-priority finding: the duplicate INSERT runs in a savepoint,
+    so the surrounding transaction (and the request) carries on."""
+    from db.db import DB
+    from models.workspaces import WS_ROLE_MEMBER, Workspaces
+
+    w = world
+    real = Workspaces.get_membership
+    calls = {"n": 0}
+
+    def first_miss(admin_id, ws_id):
+        calls["n"] += 1
+        return None if calls["n"] == 1 else real(admin_id, ws_id)
+
+    monkeypatch.setattr(Workspaces, "get_membership", first_miss)
+    with DB.atomic():
+        m = Workspaces.add_member(w["ba"].id, w["A"].id, WS_ROLE_MEMBER)  # row already exists
+        assert m is not None and m.role == WS_ROLE_MEMBER
+        assert Workspaces.list_members(w["A"].id)  # transaction still usable
+
+
+def test_template_limit_is_per_workspace(world, monkeypatch):
+    from routes import workspace as workspace_routes
+
+    w = world
+    app = FastAPI()
+    app.include_router(workspace_routes.router, prefix="/api/admin")
+    from services.auth.dependencies import get_admin
+
+    app.dependency_overrides[get_admin] = lambda: w["root"]
+    client = TestClient(app)
+    monkeypatch.setattr(workspace_routes, "MAX_WORKSPACE_TEMPLATES", 1)
+
+    def add(ws):
+        return client.post("/api/admin/workspace/templates",
+                           json={"name": _u("t"), "config_json": {}, "workspace_id": w[ws].id})
+
+    assert add("A").status_code == 201
+    assert add("B").status_code == 201  # B has its own allowance
+    assert add("A").status_code == 409
+
+
+def test_viewers_see_roles_but_not_emails(world):
+    from models.admin_users import AdminUsers
+    from services.auth.user_resolver import grant_bot_admin
+
+    w = world
+    viewer = AdminUsers.insert(id=_u("adm"), email=f"{_u('v')}@x.example", is_active=True)
+    grant_bot_admin(viewer.id, w["a1"], "viewer")
+    as_viewer = w["as_"](viewer).get(f"/api/admin/bots/{w['a1'].slug}/admins").json()
+    assert as_viewer and all(m["email"] is None and m["name"] is None for m in as_viewer)
+    assert {m["admin_id"] for m in as_viewer} >= {w["wa"].id, w["ba"].id}
+    as_wa = w["as_"](w["wa"]).get(f"/api/admin/bots/{w['a1'].slug}/admins").json()
+    assert {m["email"] for m in as_wa} >= {w["wa"].email, w["ba"].email}
+
+
+def test_refresh_claims_admin_matches_me(world):
+    from routes.auth import me_payload
+
+    body = me_payload(w := world["mixed"])
+    assert {"workspaces", "can_create_bots", "memberships"} <= set(body)
+    assert all(m["role"] != "owner" for m in body["memberships"])
+    assert body["id"] == w.id

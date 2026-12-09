@@ -75,23 +75,34 @@ export type WorkspaceMember = {
 /** ``admin`` = Workspace Admin (superadmin only), ``bot_admin`` = Bot Admin. */
 export type InviteRole = "admin" | "bot_admin";
 
+/** An invitation as its senders see it. The link's token only ever goes
+ * to the invitee by email, so senders revoke and resend by ``id``. */
 export type WorkspaceInvite = {
   id: string;
-  token: string | null;
   email: string;
   role: InviteRole;
   bots: WorkspaceMemberBot[];
   invited_by_email: string | null;
   created_at: string;
   expires_at: string | null;
-  invite_url: string | null;
 };
 
 export type InviteResult = {
   email: string;
-  status: "invited" | "updated" | "already_member" | "is_superadmin" | "invalid" | "resent";
-  invite_url: string | null;
+  status: "invited" | "updated" | "already_member" | "already_invited" | "is_superadmin" | "invalid" | "resent";
   email_queued: boolean;
+};
+
+/** Pending invitation that grants a bot, for that bot's Members page. */
+export type OutgoingInvite = {
+  id: string;
+  email: string;
+  role: string;
+  invite_type: "workspace_admin" | "bot_admin" | null;
+  workspace_id: string | null;
+  bots: WorkspaceMemberBot[];
+  created_at: string;
+  expires_at: string | null;
 };
 
 /** Row of the superadmin's Users list: account plus its workspace roles. */
@@ -145,9 +156,9 @@ export type InviteByToken = {
 export type MyInvite = InviteByToken;
 
 export type SpaceInviteCreated = PendingAdmin & {
-  invite_url: string | null;
   bot_slug: string | null;
   bot_name: string | null;
+  email_queued: boolean;
 };
 
 export type Message = {
@@ -1386,13 +1397,14 @@ export const api = {
       "POST",
       `/admins/invites/${encodeURIComponent(token)}/reject`,
     ),
-  revokeInvite: (token: string) =>
+  /** Revoke by invite id (senders never see tokens). */
+  revokeInvite: (inviteId: string) =>
     request<void>(
       "DELETE",
-      `/admins/invites/${encodeURIComponent(token)}`,
+      `/admins/invites/${encodeURIComponent(inviteId)}`,
     ),
   listInvitesForBot: (slug: string) =>
-    request<MyInvite[]>(
+    request<OutgoingInvite[]>(
       "GET",
       `/admins/invites/for-bot/${encodeURIComponent(slug)}`,
     ),

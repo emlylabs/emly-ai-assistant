@@ -53,9 +53,11 @@ PUBLIC_ROUTES: dict[tuple[str, str], str] = {
     # --- Embedded OIDC issuer (local sign-in) and discovery.
     ("GET", "/api/auth/local/authorize"): "local issuer login form",
     ("POST", "/api/auth/local/authorize"): "local issuer login submit",
-    ("POST", "/api/auth/local/signup"): "invite-only local sign-up (needs an open invite token)",
+    ("POST", "/api/auth/local/email-code"): "invitations only: emails a code to the invited address (needs an open invite token)",
+    ("POST", "/api/auth/local/email-code/verify"): "invitations only: sets the password with the emailed code (needs the code and an open invite token)",
     ("POST", "/api/auth/local/token"): "local issuer token endpoint",
     ("POST", "/api/auth/local/logout"): "local issuer logout",
+    ("GET", "/api/auth/local/logout"): "local issuer end-session: redirects the browser after sign-out (allowed origins only)",
     ("GET", "/.well-known/openid-configuration"): "OIDC discovery",
     ("GET", "/.well-known/jwks.json"): "OIDC signing keys",
     # --- Invite landing page: the 256-bit invite token in the URL is the

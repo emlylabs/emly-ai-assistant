@@ -36,7 +36,7 @@ from peewee import (
     TextField,
 )
 from playhouse.shortcuts import model_to_dict
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 from db.db import DB
 
@@ -102,7 +102,10 @@ class PendingAdminModel(BaseModel):
     expires_at: Optional[datetime] = None
     consumed_at: Optional[datetime] = None
     consumed_by: Optional[str] = None
-    token: Optional[str] = None
+    # The invitation link's secret. Never serialized (``exclude=True``), so
+    # no API response built from this model leaks it; only the invitee's
+    # own views (``routes.admin_admins.InviteByTokenView``) set it explicitly.
+    token: Optional[str] = Field(default=None, exclude=True)
     status: str = STATUS_PENDING
     kind: str = KIND_SUPERADMIN_LEGACY
     target_bot_id: Optional[str] = None
@@ -260,14 +263,19 @@ class PendingAdminsTable:
         )
 
     def update_workspace_invite(
-        self, row_id: str, *, workspace_role: str, bot_assignments: Optional[List[dict]] = None,
-        expires_at: Optional[datetime] = None,
+        self, row_id: str, *, invited_by: str, workspace_role: str,
+        bot_assignments: Optional[List[dict]] = None, expires_at: Optional[datetime] = None,
     ) -> Optional[PendingAdminModel]:
         """Re-inviting the same email to the same workspace updates the
-        pending row (role, bots, expiry) instead of creating a second one."""
+        pending row instead of creating a second one. The re-inviter
+        becomes the inviter (authority is re-checked against them at
+        sign-in and accept), and the token is replaced so links from
+        earlier emails stop working."""
         updates: dict = {
+            "invited_by": invited_by,
             "workspace_role": workspace_role,
             "bot_assignments": json.dumps(list(bot_assignments or [])),
+            "token": secrets.token_urlsafe(32),
         }
         if expires_at is not None:
             updates["expires_at"] = expires_at

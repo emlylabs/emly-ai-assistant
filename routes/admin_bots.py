@@ -32,6 +32,7 @@ from services.audit import audit, audited_change
 from services.auth.dependencies import get_admin
 from models.workspaces import DEFAULT_WORKSPACE_ID, Workspaces
 from services.authz import (
+    has_role_at_least,
     require_bot_creator,
     require_member,
     require_owner,
@@ -257,6 +258,10 @@ def create_bot(
     check_new_config(config_json, copied_from=copied_from)
 
     bot_id = f"bot-{uuid.uuid4()}"
+    # Lock the workspace row and re-check it is live in the same
+    # transaction as the insert: a concurrent delete can't slip between.
+    if not Workspaces.lock_live(ws.id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "workspace_deleted"})
     bot = Bots.insert(
         id=bot_id,
         slug=payload.slug,
@@ -741,6 +746,10 @@ def restore_bot(
         # Idempotent: already-live is a no-op success.
         return _bot_to_response(bot)
     require_owner(admin, bot.id)
+    # Its workspace may have been deleted meanwhile (that removed its
+    # grants); restoring would put a live bot in a deleted workspace.
+    if bot.workspace_id and not Workspaces.lock_live(bot.workspace_id):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "workspace_deleted"})
     Bots.restore(bot.id)
     log.info("Admin %s restored bot=%s", admin.id, bot.id)
     audit(
@@ -771,6 +780,9 @@ def list_bot_admins(
 ):
     bot = _resolve_bot(slug)
     require_member(admin, bot.id)
+    # Everyone with access sees who has which role; only those who manage
+    # the list (Workspace Admins, superadmin) see emails and names.
+    show_contact = has_role_at_least(admin, bot.id, "owner")
     out: List[MembershipResponse] = []
     seen: set[str] = set()
     if bot.workspace_id:
@@ -783,14 +795,17 @@ def list_bot_admins(
             seen.add(a.id)
             out.append(MembershipResponse(admin_id=a.id, bot_id=bot.id, role="owner",
                                           created_at=wm.created_at, inherited=True,
-                                          email=a.email, name=a.name))
+                                          email=a.email if show_contact else None,
+                                          name=a.name if show_contact else None))
     for m in AdminBotMemberships.list_for_bot(bot.id):
         if m.admin_id in seen:
             continue
         a = AdminUsers.get_by_id(m.admin_id)
         out.append(MembershipResponse(
             admin_id=m.admin_id, bot_id=m.bot_id, role="admin" if m.role == "owner" else m.role,
-            created_at=m.created_at, email=a.email if a else None, name=a.name if a else None,
+            created_at=m.created_at,
+            email=a.email if a and show_contact else None,
+            name=a.name if a and show_contact else None,
         ))
     return out
 

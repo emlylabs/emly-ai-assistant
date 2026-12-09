@@ -435,13 +435,13 @@ class SpaceInviteRequest(BaseModel):
 
 
 class SpaceInviteResponse(PendingAdminModel):
-    """Pending row plus the click-through URL — convenience for the UI so
-    it can show a copy-link button without re-deriving ``PUBLIC_BASE_URL``
-    on the client."""
+    """The pending row (its token is never serialized) plus the bot. The
+    link goes to the invitee by email only: anyone holding it could act
+    on the invitation's behalf, so it isn't returned to the inviter."""
 
-    invite_url: Optional[str] = None
     bot_slug: Optional[str] = None
     bot_name: Optional[str] = None
+    email_queued: bool = False
 
 
 class InviteBot(BaseModel):
@@ -473,7 +473,21 @@ class InviteByTokenView(BaseModel):
 
 
 class MyInviteView(InviteByTokenView):
-    """Row for the in-app "My invites" list."""
+    """Row for the in-app "My invites" list (the invitee's own; the token
+    is what they accept or decline with)."""
+
+
+class OutgoingInviteView(BaseModel):
+    """An invitation as its senders see it: no token. Revoked by ``id``."""
+
+    id: str
+    email: EmailStr
+    role: str
+    invite_type: Optional[str] = None
+    workspace_id: Optional[str] = None
+    bots: List[InviteBot] = []
+    created_at: datetime
+    expires_at: Optional[datetime] = None
 
 
 def _primary_assignment(p: PendingAdminModel) -> tuple[Optional[str], Optional[str]]:
@@ -582,6 +596,8 @@ async def create_space_invite(
                          grants=[{"bot_id": bot.id, "role": payload.role}])
     if outcome.status == "is_superadmin":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "is_superadmin"})
+    if outcome.status == "already_invited":
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "invite_already_pending"})
     if outcome.status == "already_member":
         existing = AdminUsers.get_by_email(str(payload.email))
         m = AdminBotMemberships.get(existing.id, bot.id) if existing else None
@@ -590,13 +606,11 @@ async def create_space_invite(
             detail={"code": "already_member", "role": m.role if m else "admin"},
         )
     pending = outcome.pending
-    from services.invite_email import build_accept_url
-
     return SpaceInviteResponse(
         **pending.model_dump(),
-        invite_url=build_accept_url(pending.token) if pending.token else None,
         bot_slug=bot.slug,
         bot_name=bot.name,
+        email_queued=outcome.email_queued,
     )
 
 
@@ -765,16 +779,17 @@ def can_manage_invite(admin: AdminUserModel, row: PendingAdminModel) -> bool:
     return is_workspace_admin(admin, _invite_workspace_id(row))
 
 
-@router.delete("/admins/invites/{token}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete("/admins/invites/{invite_id}", status_code=status.HTTP_204_NO_CONTENT)
 @audited_change
-async def revoke_invite(
-    token: str,
+def revoke_invite(
+    invite_id: str,
     admin: AdminUserModel = Depends(get_admin),
 ) -> None:
-    """Soft revoke — the row stays for audit; the token returns 410 on the
-    next click."""
-    row = PendingAdmins.get_by_token(token)
-    if row is None:
+    """Soft revoke by invite id — the row stays for audit; its link
+    returns 410 on the next click. Senders never see the token, so they
+    can't revoke (or use) an invitation by it."""
+    row = PendingAdmins.get_by_id(invite_id)
+    if row is None or row.kind not in (KIND_SPACE_INVITE, KIND_WORKSPACE_INVITE):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "invite_not_found"},
@@ -798,24 +813,32 @@ async def revoke_invite(
         target_id=row.id,
         payload={"email": row.email, "workspace_id": row.target_workspace_id},
     )
+    from services.auth.email_codes import remove_orphan_signup_credential
+
+    remove_orphan_signup_credential(row.email, reason="invite_revoked")
 
 
-@router.get("/admins/invites/for-bot/{bot_slug}", response_model=List[MyInviteView])
+def _outgoing_view(p: PendingAdminModel) -> OutgoingInviteView:
+    v = _invite_view(p)
+    return OutgoingInviteView(id=p.id, email=p.email, role=v["role"], invite_type=v["invite_type"],
+                              workspace_id=_invite_workspace_id(p), bots=v["bots"],
+                              created_at=p.created_at, expires_at=p.expires_at)
+
+
+@router.get("/admins/invites/for-bot/{bot_slug}", response_model=List[OutgoingInviteView])
 async def list_invites_for_bot(
     bot_slug: str,
     admin: AdminUserModel = Depends(get_admin),
-) -> List[MyInviteView]:
-    """Pending invites that grant this bot. Used by the bot Members panel
-    to surface outgoing invites with a revoke action."""
+) -> List[OutgoingInviteView]:
+    """Pending invites that grant this bot, for the bot Members panel.
+    Workspace Admins and the superadmin only; no tokens."""
     bot = Bots.get_by_slug(bot_slug)
     if bot is None or bot.is_deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "bot_not_found"},
         )
-    from services.authz import require_member
-
-    require_member(admin, bot.id)
+    require_owner(admin, bot.id)
     rows = [
         p
         for p in PendingAdmins.list_pending()
@@ -823,4 +846,4 @@ async def list_invites_for_bot(
         and (p.target_bot_id == bot.id
              or any(e.get("bot_id") == bot.id for e in p.bot_assignments or []))
     ]
-    return [_build_my_invite_view(p) for p in rows]
+    return [_outgoing_view(p) for p in rows]

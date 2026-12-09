@@ -435,15 +435,10 @@ async def login(
 
     extra = _invite_login_params(return_to)
     try:
-        if extra:
-            url = provider.authorize_url(
-                oauth_state, _redirect_uri(request), state_override=state_override,
-                extra_params=extra,
-            )
-        else:
-            url = provider.authorize_url(
-                oauth_state, _redirect_uri(request), state_override=state_override
-            )
+        url = provider.authorize_url(
+            oauth_state, _redirect_uri(request), state_override=state_override,
+            extra_params=extra or None,
+        )
     except Exception:
         log.exception("Could not build the IdP authorize URL (sign-in server unreachable?)")
         return _auth_error(request, 502, {"code": "idp_unavailable"})
@@ -634,6 +629,12 @@ async def logout(
 async def me(admin = Depends(get_admin)):
     """Returns the resolved admin row + memberships. The UI calls this on app
     boot to know who's signed in and what they can access."""
+    return me_payload(admin)
+
+
+def me_payload(admin) -> dict:
+    """The ``/auth/me`` body. Also returned by the BFF's refresh-claims
+    call (``routes.bff_auth``) so both describe the admin the same way."""
     from models.admin_bot_memberships import AdminBotMemberships
     from models.bots import Bot
     from models.workspaces import Workspaces

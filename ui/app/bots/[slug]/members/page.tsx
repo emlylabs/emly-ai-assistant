@@ -17,7 +17,7 @@ import {
   ApiError,
   GrantableRole,
   Membership,
-  MyInvite,
+  OutgoingInvite,
   WorkspaceMember,
   api,
 } from "@/lib/api";
@@ -52,7 +52,7 @@ export default function BotMembersPage() {
 
   const [members, setMembers] = useState<Membership[] | null>(null);
   const [workspaceMembers, setWorkspaceMembers] = useState<WorkspaceMember[]>([]);
-  const [pendingInvites, setPendingInvites] = useState<MyInvite[] | null>(null);
+  const [pendingInvites, setPendingInvites] = useState<OutgoingInvite[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [grantOpen, setGrantOpen] = useState(false);
   const [grantAdminId, setGrantAdminId] = useState("");
@@ -76,12 +76,16 @@ export default function BotMembersPage() {
   }, [slug]);
 
   const refreshInvites = useCallback(async () => {
+    if (!canManage) {
+      setPendingInvites([]);  // only Workspace Admins see outgoing invitations
+      return;
+    }
     try {
       setPendingInvites(await api.listInvitesForBot(slug));
     } catch {
       setPendingInvites([]);
     }
-  }, [slug]);
+  }, [slug, canManage]);
 
   useEffect(() => {
     refresh();
@@ -105,7 +109,8 @@ export default function BotMembersPage() {
 
   const emailOf = useCallback(
     (m: Membership) =>
-      m.email ?? workspaceMembers.find((w) => w.admin_id === m.admin_id)?.email ?? m.admin_id,
+      // Emails are only sent to people who manage the list.
+      m.email ?? workspaceMembers.find((w) => w.admin_id === m.admin_id)?.email ?? "Member",
     [workspaceMembers],
   );
 
@@ -117,9 +122,9 @@ export default function BotMembersPage() {
     try {
       const res = await api.createSpaceInvite({ email: inviteEmail, bot_slug: slug, role: inviteRole });
       setInviteResult(
-        res.invite_url
-          ? `Invitation sent to ${inviteEmail}. Share this link if the email is delayed: ${res.invite_url}`
-          : `Invitation created for ${inviteEmail}. Set PUBLIC_BASE_URL on the server to enable email delivery.`,
+        res.email_queued
+          ? `Invitation sent to ${inviteEmail}.`
+          : `Invitation created for ${inviteEmail}, but the email couldn't be sent: email isn't set up on the server.`,
       );
       setInviteEmail("");
       setInviteRole("admin");
@@ -131,6 +136,8 @@ export default function BotMembersPage() {
           ? "That person is already in this workspace. Use Add member instead."
           : code === "is_superadmin"
           ? "That's the superadmin, who already has access to everything."
+          : code === "invite_already_pending"
+          ? "The superadmin has already invited them as Workspace Admin."
           : err instanceof Error
           ? err.message
           : "Failed to send invitation",
@@ -140,10 +147,10 @@ export default function BotMembersPage() {
     }
   }
 
-  async function onRevokeInvite(token: string) {
+  async function onRevokeInvite(inviteId: string) {
     if (!confirm("Revoke this pending invitation?")) return;
     try {
-      await api.revokeInvite(token);
+      await api.revokeInvite(inviteId);
       await refreshInvites();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Failed to revoke");
@@ -303,7 +310,7 @@ export default function BotMembersPage() {
               </thead>
               <tbody>
                 {pendingInvites.map((inv) => (
-                  <tr key={inv.token}>
+                  <tr key={inv.id}>
                     <td data-label="Email">{inv.email}</td>
                     <td data-label="Role">
                       <span className="tag">
@@ -315,7 +322,7 @@ export default function BotMembersPage() {
                     </td>
                     <td style={{ textAlign: "right" }}>
                       {canManage && (
-                        <button className="ghost" onClick={() => onRevokeInvite(inv.token)}>Revoke</button>
+                        <button className="ghost" onClick={() => onRevokeInvite(inv.id)}>Revoke</button>
                       )}
                     </td>
                   </tr>

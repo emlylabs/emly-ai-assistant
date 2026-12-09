@@ -10,16 +10,21 @@ Endpoints:
 - ``GET /.well-known/jwks.json`` — public JWKS from the keystore.
 - ``GET  /api/auth/local/authorize`` — minimal HTML login form.
 - ``POST /api/auth/local/authorize`` — verify creds, mint code, redirect.
-- ``POST /api/auth/local/signup`` — invite-only account creation: an
-  invited email with no account sets a password, then signs in. Needs the
-  invitation's URL token (proof of inbox access); there is no open sign-up.
+- ``POST /api/auth/local/email-code`` and ``…/email-code/verify`` —
+  invitations only: email a 6-digit code to the invited address, then
+  check it and set the password (new account, or a reset) and sign in.
+  The invitation token alone can't set a password; there is no open
+  sign-up (``services.auth.email_codes``).
 - ``POST /api/auth/local/token`` — exchange code for access + id tokens;
   also accepts ``grant_type=refresh_token`` for BFF silent renewal.
 - ``POST /api/auth/local/logout`` — issuer-side logout. Accepts an
   optional ``refresh_token`` form field to revoke the BFF token.
+- ``GET /api/auth/local/logout`` — the discovery doc's
+  ``end_session_endpoint``, where the admin UI sends the browser after
+  sign-out. Redirects to ``post_logout_redirect_uri`` when it is on an
+  allowed origin, else to the sign-in page.
 
-Password-reset, email-verify, and forced-password-change endpoints are
-deferred to Phase 2c (still in scope for Phase 2 but separately committed).
+Password reset outside an open invitation is not offered.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 from html import escape as html_escape
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -246,6 +251,14 @@ _AUTHORIZE_FORM_HTML = """<!doctype html>
     }}
     button:hover {{ background: color-mix(in oklch, var(--fg) 88%, var(--surface)); }}
     button:active {{ transform: translateY(1px); }}
+    button.secondary {{
+      margin-top: 10px;
+      background: transparent;
+      color: var(--muted);
+      border-color: var(--border);
+      font-weight: 500;
+    }}
+    button.secondary:hover {{ background: var(--fg-soft); color: var(--fg); }}
 
     p.muted {{
       margin: 12px 0 0;
@@ -280,6 +293,7 @@ _AUTHORIZE_FORM_HTML = """<!doctype html>
       {extra_hidden}
       {fields_html}
       <button type="submit">{button_label}</button>
+      {secondary_html}
       {error_html}
     </form>
   </main>
@@ -307,25 +321,44 @@ _CHANGE_PASSWORD_FIELDS = """<p class="muted">You need to choose a new password 
       <input id="new_password_confirm" name="new_password_confirm" type="password" required minlength="{min_len}" autocomplete="new-password">"""
 
 
-# Invite-only account creation: shown instead of the password field when
-# the login link came from an invitation email and the invited address has
-# no account yet.
-_SIGN_UP_FIELDS = """<p class="muted">You've been invited. Create your account to continue.</p>
+# Invitations, built-in sign-in only. Creating the account (or choosing a
+# new password) takes a code emailed to the invited address, so holding
+# the invitation link is not enough: ``services.auth.email_codes``.
+_EMAIL_CODE_START_FIELDS = {
+    "signup": """<p class="muted">You've been invited. To create your account, we'll email a 6-digit code to this address to confirm it's yours.</p>
       <label for="email">Email</label>
-      <input id="email" name="email" type="email" required readonly value="{email}" autocomplete="username">
-      <label for="name">Your name</label>
-      <input id="name" name="name" type="text" maxlength="255" autofocus autocomplete="name">
-      <label for="new_password">Password (at least {min_len} characters)</label>
+      <input id="email" type="email" readonly value="{email}" autocomplete="username">""",
+    "reset": """<p class="muted">We'll email a 6-digit code to this address. Enter it on the next page to choose a new password.</p>
+      <label for="email">Email</label>
+      <input id="email" type="email" readonly value="{email}" autocomplete="username">""",
+}
+
+_EMAIL_CODE_FINISH_FIELDS = """<p class="muted">{notice}</p>
+      <label for="email">Email</label>
+      <input id="email" type="email" readonly value="{email}" autocomplete="username">
+      <label for="code">6-digit code from the email</label>
+      <input id="code" name="code" type="text" required autofocus inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{{6,7}}" maxlength="7">
+      {name_field}
+      <label for="new_password">{password_label} (at least {min_len} characters)</label>
       <input id="new_password" name="new_password" type="password" required minlength="{min_len}" autocomplete="new-password">
       <label for="new_password_confirm">Repeat password</label>
       <input id="new_password_confirm" name="new_password_confirm" type="password" required minlength="{min_len}" autocomplete="new-password">"""
 
+_NAME_FIELD = """<label for="name">Your name</label>
+      <input id="name" name="name" type="text" maxlength="255" autocomplete="name">"""
+
+_EMAIL_CODE_START = "/api/auth/local/email-code"
+_EMAIL_CODE_FINISH = "/api/auth/local/email-code/verify"
+
 _INVALID_INVITE = "This invitation link is no longer valid. Ask for a new invitation."
+_EMAIL_OFF = ("This server can't send email, so the code can't be delivered. "
+              "Ask your administrator to set up email.")
+_BAD_CODE = "That code is wrong or has expired. Use the latest email, or send a new code."
 
 
 def _open_invite(token: str | None, email: str | None = None):
-    """The pending invite behind ``token`` if it can still be used to
-    create an account (optionally for ``email``), else None."""
+    """The pending invite behind ``token`` if it is still open (optionally
+    for ``email``), else None."""
     if not token or len(token) > 128:
         return None
     from models.pending_admins import (
@@ -363,11 +396,24 @@ def _needs_account(email: str) -> bool:
     )
 
 
+def _credential_key(email: str) -> str:
+    """Where this address's password lives: the admin id once the account
+    exists, ``bootstrap:<email>`` before the first sign-in."""
+    admin = AdminUsers.get_by_email(email)
+    return admin.id if admin is not None else f"bootstrap:{email.lower()}"
+
+
 def _render_authorize_form(
     *, params: dict, error: str | None = None, change_password_for: str | None = None,
-    login_hint: str | None = None, signup_for: str | None = None, invite: str | None = None,
+    login_hint: str | None = None, invite: str | None = None,
+    code_start_for: str | None = None, code_finish_for: str | None = None,
+    code_purpose: str = "signup", code_notice: str | None = None, offer_reset: bool = False,
 ) -> HTMLResponse:
     """Render the local-issuer login form.
+
+    Steps: sign in (default) · change a ``must_change`` password ·
+    invitations: ask for an emailed code (``code_start_for``) · enter it
+    with the new password (``code_finish_for``).
 
     All interpolated values are HTML-escaped (with quote=True so they're safe
     in attribute context). Format-validation in ``parse_authorize_request``
@@ -376,45 +422,55 @@ def _render_authorize_form(
     format validation but contain attacker bytes (notably ``redirect_uri`` and
     ``scope``, where the allowlist lives in env config, not in the parser).
     """
+    e = lambda v: html_escape(v or "", quote=True)  # noqa: E731
+    min_len = min_password_length()
+    signup = code_purpose == "signup"
+    secondary = ""
+    hidden = ""
+    if code_start_for:
+        title = "Create your account" if signup else "Choose a new password"
+        action, button = _EMAIL_CODE_START, "Email me a code"
+        fields = _EMAIL_CODE_START_FIELDS[code_purpose].format(email=e(code_start_for))
+        hidden = f'<input type="hidden" name="purpose" value="{e(code_purpose)}">'
+    elif code_finish_for:
+        title = "Create your account" if signup else "Choose a new password"
+        action = _EMAIL_CODE_FINISH
+        button = "Create account and sign in" if signup else "Save password and sign in"
+        fields = _EMAIL_CODE_FINISH_FIELDS.format(
+            notice=e(code_notice or "We emailed you a 6-digit code. It works once and expires in 10 minutes."),
+            email=e(code_finish_for), min_len=min_len,
+            name_field=_NAME_FIELD if signup else "",
+            password_label="Password" if signup else "New password",
+        )
+        hidden = f'<input type="hidden" name="purpose" value="{e(code_purpose)}">'
+        secondary = (f'<button type="submit" class="secondary" formaction="{_EMAIL_CODE_START}" '
+                     'formnovalidate>Send a new code</button>')
+    elif change_password_for:
+        title, action, button = "Choose a new password", "/api/auth/local/authorize", "Change password and sign in"
+        fields = _CHANGE_PASSWORD_FIELDS.format(email=e(change_password_for), min_len=min_len)
+    else:
+        title, action, button = "Sign in", "/api/auth/local/authorize", "Sign in"
+        fields = _SIGN_IN_FIELDS.format(email=e(login_hint))
+        if offer_reset and invite:
+            secondary = (f'<button type="submit" class="secondary" formaction="{_EMAIL_CODE_START}" '
+                         'formnovalidate name="purpose" value="reset">Forgot your password?</button>')
+    if invite and (code_start_for or code_finish_for or secondary):
+        hidden += f'<input type="hidden" name="invite" value="{e(invite)}">'
     html = _AUTHORIZE_FORM_HTML.format(
-        client_id=html_escape(params.get("client_id", ""), quote=True),
-        redirect_uri=html_escape(params.get("redirect_uri", ""), quote=True),
-        state=html_escape(params.get("state", ""), quote=True),
-        nonce=html_escape(params.get("nonce") or "", quote=True),
-        code_challenge=html_escape(params.get("code_challenge", ""), quote=True),
-        code_challenge_method=html_escape(
-            params.get("code_challenge_method", "S256"), quote=True
-        ),
-        scope=html_escape(params.get("scope", "openid email profile"), quote=True),
-        error_html=(
-            f'<p class="err">{html_escape(error, quote=True)}</p>' if error else ""
-        ),
-        title=(
-            "Create your account" if signup_for
-            else "Choose a new password" if change_password_for else "Sign in"
-        ),
-        button_label=(
-            "Create account and sign in" if signup_for
-            else "Change password and sign in" if change_password_for else "Sign in"
-        ),
-        form_action="/api/auth/local/signup" if signup_for else "/api/auth/local/authorize",
-        extra_hidden=(
-            f'<input type="hidden" name="invite" value="{html_escape(invite, quote=True)}">'
-            if signup_for and invite else ""
-        ),
-        fields_html=(
-            _SIGN_UP_FIELDS.format(
-                email=html_escape(signup_for, quote=True),
-                min_len=min_password_length(),
-            )
-            if signup_for
-            else _CHANGE_PASSWORD_FIELDS.format(
-                email=html_escape(change_password_for, quote=True),
-                min_len=min_password_length(),
-            )
-            if change_password_for
-            else _SIGN_IN_FIELDS.format(email=html_escape(login_hint or "", quote=True))
-        ),
+        client_id=e(params.get("client_id")),
+        redirect_uri=e(params.get("redirect_uri")),
+        state=e(params.get("state")),
+        nonce=e(params.get("nonce")),
+        code_challenge=e(params.get("code_challenge")),
+        code_challenge_method=e(params.get("code_challenge_method") or "S256"),
+        scope=e(params.get("scope") or "openid email profile"),
+        error_html=f'<p class="err">{e(error)}</p>' if error else "",
+        title=title,
+        button_label=button,
+        form_action=action,
+        extra_hidden=hidden,
+        fields_html=fields,
+        secondary_html=secondary,
     )
     from services.ui_csp import STATIC_PAGE_POLICY
 
@@ -423,6 +479,26 @@ def _render_authorize_form(
 
 def _4xx(message: str, status_code: int = 400) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status_code)
+
+
+def _check_authorize_form(request: Request, params: dict):
+    """Validate the OAuth fields every form step carries. Raises FlowError."""
+    authz = parse_authorize_request(
+        client_id=params.get("client_id"),
+        redirect_uri=params.get("redirect_uri"),
+        state=params.get("state"),
+        nonce=params.get("nonce"),
+        code_challenge=params.get("code_challenge"),
+        code_challenge_method=params.get("code_challenge_method"),
+        response_type="code",
+        scope=params.get("scope"),
+    )
+    check_client(
+        authz,
+        configured_client_id=configured_client_id(),
+        allowed_redirect_uris=allowed_redirect_uris(request),
+    )
+    return authz
 
 
 @router.get(
@@ -452,24 +528,30 @@ async def authorize_get(request: Request):
     except (InvalidAuthorizeRequest, UnknownClientError, InvalidRedirectUriError) as e:
         return _4xx(str(e))
     # Arrived from an invitation email: prefill the invited address, and
-    # offer account creation if that address has no account yet.
+    # offer account creation (no account yet) or a password reset, both
+    # through an emailed code.
     login_hint = (params.get("login_hint") or "")[:255] or None
     invite_token = params.get("invite")
     if invite_token:
         row = _open_invite(invite_token)
         if row is not None and _needs_account(row.email):
-            return _render_authorize_form(params=params, signup_for=row.email, invite=invite_token)
+            return _render_authorize_form(params=params, code_start_for=row.email,
+                                          code_purpose="signup", invite=invite_token)
         if row is not None:
-            login_hint = row.email
+            return _render_authorize_form(params=params, login_hint=row.email,
+                                          invite=invite_token, offer_reset=True)
     return _render_authorize_form(params=params, login_hint=login_hint)
 
 
+_CODE_FORM_LIMIT = rate_limit("local_signup")
+
+
 @router.post(
-    "/api/auth/local/signup",
+    _EMAIL_CODE_START,
     include_in_schema=False,
-    dependencies=[Depends(rate_limit("local_signup"))],
+    dependencies=[Depends(_CODE_FORM_LIMIT)],
 )
-async def signup_post(
+async def email_code_start(
     request: Request,
     client_id: str = Form(...),
     redirect_uri: str = Form(...),
@@ -478,70 +560,122 @@ async def signup_post(
     code_challenge_method: str = Form("S256"),
     nonce: str | None = Form(None),
     scope: str = Form("openid email profile"),
-    email: str = Form(...),
     invite: str = Form(...),
+):
+    """Email a code to the invited address (invitations only). Whether it
+    is for a new account or a new password follows from the address: no
+    account yet → sign-up, otherwise → reset."""
+    from services.auth import email_codes
+
+    params = {"client_id": client_id, "redirect_uri": redirect_uri, "state": state, "nonce": nonce,
+              "code_challenge": code_challenge, "code_challenge_method": code_challenge_method,
+              "scope": scope}
+    try:
+        _check_authorize_form(request, params)
+    except FlowError as e:
+        return _4xx(str(e))
+    row = _open_invite(invite)
+    if row is None:
+        audit("auth.local.email_code_failed", success=False, request=request,
+              payload={"reason": "invalid_invite"})
+        return _render_authorize_form(params=params, error=_INVALID_INVITE)
+    email = row.email.lower()
+    purpose = email_codes.PURPOSE_SIGNUP if _needs_account(email) else email_codes.PURPOSE_RESET
+    result = email_codes.issue(purpose, email, invite_id=row.id)
+    if result == email_codes.EMAIL_DISABLED:
+        return _render_authorize_form(params=params, error=_EMAIL_OFF, code_start_for=email,
+                                      code_purpose=purpose, invite=invite)
+    if result == email_codes.SENT:
+        audit("auth.local.email_code_sent", success=True, request=request,
+              payload={"email": email, "purpose": purpose, "invite_id": row.id})
+    notice = (
+        f"We emailed a 6-digit code to {email}. It works once and expires in 10 minutes."
+        if result == email_codes.SENT
+        else f"We sent a code to {email} less than a minute ago. Check your inbox (and spam folder)."
+    )
+    return _render_authorize_form(params=params, code_finish_for=email, code_purpose=purpose,
+                                  code_notice=notice, invite=invite)
+
+
+@router.post(
+    _EMAIL_CODE_FINISH,
+    include_in_schema=False,
+    dependencies=[Depends(_CODE_FORM_LIMIT)],
+)
+async def email_code_finish(
+    request: Request,
+    client_id: str = Form(...),
+    redirect_uri: str = Form(...),
+    state: str = Form(...),
+    code_challenge: str = Form(...),
+    code_challenge_method: str = Form("S256"),
+    nonce: str | None = Form(None),
+    scope: str = Form("openid email profile"),
+    invite: str = Form(...),
+    purpose: str = Form(...),
+    code: str = Form(...),
     name: str | None = Form(None),
     new_password: str = Form(...),
     new_password_confirm: str = Form(...),
 ):
-    """Create the local account for an invited address, then sign in.
+    """Check the emailed code, then set the password and sign in.
 
-    The invitation token is required and must be open and issued to this
-    exact email: the token is what proves the person can read that inbox.
-    Every invalid-invite case gets the same message. The password is
-    stored under ``bootstrap:<email>``; the first sign-in creates the
-    admin row from the invite and moves the credential onto it
-    (``user_resolver._migrate_bootstrap_credential``)."""
-    params = {
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "state": state,
-        "nonce": nonce,
-        "code_challenge": code_challenge,
-        "code_challenge_method": code_challenge_method,
-        "scope": scope,
-    }
+    Sign-up stores the password under ``bootstrap:<email>``; the first
+    sign-in creates the admin row from the invitation and moves the
+    credential onto it (``user_resolver._migrate_bootstrap_credential``).
+    A reset replaces the password wherever it lives and ends existing
+    sessions (refresh tokens issued before it are refused)."""
+    from services.auth import email_codes
+
+    params = {"client_id": client_id, "redirect_uri": redirect_uri, "state": state, "nonce": nonce,
+              "code_challenge": code_challenge, "code_challenge_method": code_challenge_method,
+              "scope": scope}
     try:
-        authz = parse_authorize_request(
-            client_id=client_id,
-            redirect_uri=redirect_uri,
-            state=state,
-            nonce=nonce,
-            code_challenge=code_challenge,
-            code_challenge_method=code_challenge_method,
-            response_type="code",
-            scope=scope,
-        )
-        check_client(
-            authz,
-            configured_client_id=configured_client_id(),
-            allowed_redirect_uris=allowed_redirect_uris(request),
-        )
+        authz = _check_authorize_form(request, params)
     except FlowError as e:
         return _4xx(str(e))
-
-    email = email.strip().lower()
-    row = _open_invite(invite, email)
-    if row is None or not _needs_account(email):
-        audit("auth.local.signup_failed", success=False, request=request,
-              payload={"email": email, "reason": "invalid_invite_or_existing_account"})
-        return _render_authorize_form(params=params, error=_INVALID_INVITE, login_hint=email)
+    row = _open_invite(invite)
+    if row is None:
+        audit("auth.local.email_code_failed", success=False, request=request,
+              payload={"reason": "invalid_invite"})
+        return _render_authorize_form(params=params, error=_INVALID_INVITE)
+    email = row.email.lower()
+    expected = email_codes.PURPOSE_SIGNUP if _needs_account(email) else email_codes.PURPOSE_RESET
+    if purpose != expected:
+        # The account was created (or removed) in between: start over.
+        return _render_authorize_form(params=params, code_start_for=email, code_purpose=expected,
+                                      invite=invite)
     problem = new_password_problem(new_password, new_password_confirm, current="")
-    if problem:
-        return _render_authorize_form(params=params, error=problem, signup_for=email, invite=invite)
-    clean_name = " ".join((name or "").split())[:255] or None
-    LocalCredentials.upsert(f"bootstrap:{email}", hash_password(new_password), must_change=False)
-    audit("auth.local.signup", success=True, request=request,
-          payload={"email": email, "invite_id": row.id})
-    code = issue_code(
+    if problem:  # checked first so a typo doesn't use up the code
+        return _render_authorize_form(params=params, error=problem, code_finish_for=email,
+                                      code_purpose=purpose, invite=invite)
+    if not email_codes.verify(purpose, email, code, invite_id=row.id):
+        audit("auth.local.email_code_failed", success=False, request=request,
+              payload={"email": email, "purpose": purpose, "reason": "bad_code"})
+        return _render_authorize_form(params=params, error=_BAD_CODE, code_finish_for=email,
+                                      code_purpose=purpose, invite=invite)
+
+    admin = AdminUsers.get_by_email(email)
+    if purpose == email_codes.PURPOSE_SIGNUP:
+        LocalCredentials.upsert(f"bootstrap:{email}", hash_password(new_password), must_change=False)
+        audit("auth.local.signup", success=True, request=request,
+              payload={"email": email, "invite_id": row.id})
+        token_name = " ".join((name or "").split())[:255] or None
+    else:
+        key = _credential_key(email)
+        LocalCredentials.upsert(key, hash_password(new_password), must_change=False)
+        audit("auth.local.password_reset", admin_id=admin.id if admin else None, success=True,
+              request=request, payload={"email": email, "invite_id": row.id})
+        token_name = admin.name if admin else None
+    code_value = issue_code(
         code_store=get_code_store(),
         authz=authz,
         admin_id=email,  # ``sub`` is the lower-cased email (see authorize_post)
-        email=email,
+        email=admin.email if admin else email,
         email_verified=True,
-        name=clean_name,
+        name=token_name,
     )
-    redirect_url = f"{redirect_uri}?{urlencode({'code': code, 'state': state})}"
+    redirect_url = f"{redirect_uri}?{urlencode({'code': code_value, 'state': state})}"
     return RedirectResponse(redirect_url, status_code=status.HTTP_302_FOUND)
 
 
@@ -692,6 +826,21 @@ async def authorize_post(
 
 
 
+def _password_changed_since(email: str | None, auth_time: datetime | None) -> bool:
+    """True when the password was set after this session signed in, so a
+    password reset ends sessions that were already open."""
+    if not email or auth_time is None:
+        return False
+    cred = LocalCredentials.get(_credential_key(email))
+    if cred is None or cred.password_set_at is None:
+        return False
+    set_at = cred.password_set_at
+    set_at = set_at.astimezone(timezone.utc).replace(tzinfo=None) if set_at.tzinfo else set_at
+    started = auth_time.astimezone(timezone.utc).replace(tzinfo=None) if auth_time.tzinfo else auth_time
+    # One second of slack: both are stamped within the same sign-in.
+    return set_at > started + timedelta(seconds=1)
+
+
 _DUMMY_HASH: str | None = None
 
 
@@ -824,6 +973,10 @@ async def token(
             )
         except CodeExchangeError as e:
             return _4xx(str(e))
+        if _password_changed_since(record.email, record.auth_time or record.issued_at):
+            audit("auth.local.refresh_refused", success=False,
+                  payload={"email": (record.email or "").lower(), "reason": "password_changed"})
+            return _4xx("invalid_grant: password changed; sign in again")
 
         # Single-use semantics: the consumed token is invalidated by
         # ``pop`` above. The response carries a freshly-minted
@@ -882,5 +1035,36 @@ async def logout(refresh_token: str | None = Form(None)) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
-# (the second `logout` route was the original; it has been replaced
-#  by the refresh-token-aware version above)
+@router.get("/api/auth/local/logout", include_in_schema=False)
+async def end_session(
+    request: Request,
+    post_logout_redirect_uri: str | None = None,
+) -> RedirectResponse:
+    """Browser end-session (RP-initiated logout).
+
+    The admin UI navigates here after ``POST /api/admin/auth/logout``
+    has already cleared its cookies and revoked the refresh token. The
+    issuer keeps no sign-in session of its own, so there is nothing
+    more to end: send the browser back. Only to an origin we'd also
+    accept as a login ``redirect_uri`` — anything else (an open
+    redirect) goes to the sign-in page instead.
+    """
+    return RedirectResponse(_post_logout_target(request, post_logout_redirect_uri), status_code=302)
+
+
+def _origin(url: str) -> str | None:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return None
+    return f"{parts.scheme}://{parts.netloc}".lower()
+
+
+def _post_logout_target(request: Request, requested: str | None) -> str:
+    fallback = f"{issuer_url(request)}/login"
+    if not requested:
+        return fallback
+    origin = _origin(requested)
+    allowed = {_origin(u) for u in allowed_redirect_uris(request)}
+    allowed.add(_origin(issuer_url(request)))
+    allowed.discard(None)
+    return requested if origin and origin in allowed else fallback

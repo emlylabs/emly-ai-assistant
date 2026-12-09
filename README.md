@@ -337,7 +337,7 @@ The app includes a built-in OIDC identity provider — no external auth service 
 | `AUTH_COOKIE_SAMESITE` | SameSite for the admin session cookies. Keep `lax`: `strict` breaks the redirect back from the IdP after sign-in. CSRF is handled by an Origin check | `lax` |
 | `AUTH_SESSION_MAX_AGE_SECONDS` | How long an admin stays signed in, counted from sign-in. After it, the background refresh is refused (audited as `auth.session_expired`) and the admin signs in again; no session cookie is set to outlive it. Applies to built-in and external sign-in, and the built-in issuer refuses older refresh tokens even when presented to it directly. The last ID token stays valid until it expires (usually within the hour). `0` means no limit. Sessions with no visible admin tab already end when the ID token expires, because the UI only refreshes while a tab is visible | `43200` (12 h) when `MODE=prod`, else no limit |
 | `AUTH_LOCAL_MIN_PASSWORD_LENGTH` | Minimum length for a new built-in password. The bootstrap password, and any password flagged for change, must be replaced at first sign-in | `12` |
-| `AUTH_RATE_LOCAL_SIGNUP` | Account creation by invited people on the built-in sign-in page, per IP | `5/minute` |
+| `AUTH_RATE_LOCAL_SIGNUP` | Requests for, and checks of, the emailed code that invited people use on the built-in sign-in page to create an account or choose a new password, per IP | `5/minute` |
 
 #### Workspaces and roles
 
@@ -349,7 +349,14 @@ Bots and saved templates live in **workspaces**. Upgrading puts everything that 
 | Workspace Admin | Invited to a workspace by the superadmin | Everything inside that workspace: create, configure and delete its bots and templates, invite Bot Admins, give them bots. Sees only the workspaces they were invited to |
 | Bot Admin | Invited to a workspace by the superadmin or one of its Workspace Admins, for chosen bots | Configure only those bots (or view them, if given read-only access) |
 
-One person can hold different roles in different workspaces. Invitations are sent from the workspace's *Members* page (several addresses at once). The email link opens the sign-in page with the address filled in. With the built-in sign-in, an invited person with no account creates one there, for that address only; with an external IdP, accounts are the IdP's business and the person signs in as usual. The invitation is accepted when they come back signed in with the invited address.
+One person can hold different roles in different workspaces. Invitations are sent from the workspace's *Members* page (several addresses at once). The email link opens the sign-in page with the address filled in. The invitation is accepted when they come back signed in with the invited address.
+
+- **Built-in sign-in:** an invited person with no account creates one there, for that address only, after typing a 6-digit code emailed to it (valid 10 minutes, 5 tries, once). The invitation link alone can't set a password, so a forwarded or leaked link doesn't give anyone the account. While an invitation is open, *Forgot your password?* on the same page resets the password the same way and ends sessions opened with the old one. Both need email (`EMAIL_SERVER`): without it, invited people who have no account yet can't create one. A password created for an invitation that is then revoked or expires, before its first sign-in, is deleted.
+- **External IdP:** accounts are the IdP's business; the person signs in as usual.
+
+Invitation links reach the invitee by email only: no screen or API shows them to the people who send or manage invitations, and invitations are revoked by id.
+
+**Upgrading an existing install:** everything moves into the *Default* workspace. People who owned bots become **Bot Admins** of those bots, not Workspace Admins: they keep configuring their bots but can no longer invite, manage members, delete or restore bots, or create bots. This is deliberate (making them Workspace Admins of *Default* would give them every other bot there too). The upgrade logs each one (`[016_workspaces] admin <id> owned N bot(s)…`); promote those who should keep those powers from *Workspaces → Default → Members*. Other superadmins than the configured one become Workspace Admins of *Default*.
 
 To use an external IdP (Keycloak, Okta, Auth0, Entra, etc.), see the detailed [Authentication section](#authentication-details) below.
 

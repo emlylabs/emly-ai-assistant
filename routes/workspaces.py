@@ -105,15 +105,15 @@ class MemberResponse(BaseModel):
 
 
 class InviteRow(BaseModel):
+    """No token or link: those reach the invitee by email only."""
+
     id: str
-    token: Optional[str] = None
     email: str
     role: str  # admin | bot_admin
     bots: List[MemberBot] = []
     invited_by_email: Optional[str] = None
     created_at: datetime
     expires_at: Optional[datetime] = None
-    invite_url: Optional[str] = None
 
 
 class MembersResponse(BaseModel):
@@ -156,8 +156,8 @@ class InviteRequest(BaseModel):
 
 class InviteResult(BaseModel):
     email: str
-    status: str  # invited | updated | already_member | is_superadmin | invalid
-    invite_url: Optional[str] = None
+    # invited | updated | already_member | already_invited | is_superadmin | invalid | resent
+    status: str
     email_queued: bool = False
 
 
@@ -198,8 +198,6 @@ def _member_bots(admin_id: str, ws_id: str) -> List[MemberBot]:
 
 
 def _invite_row(p) -> InviteRow:
-    from services.invite_email import build_accept_url
-
     inviter = AdminUsers.get_by_id(p.invited_by) if p.invited_by else None
     bots = []
     for e in p.bot_assignments or []:
@@ -207,11 +205,10 @@ def _invite_row(p) -> InviteRow:
         if b is not None and not b.is_deleted:
             bots.append(MemberBot(slug=b.slug, name=b.name, role=e.get("role") or "admin"))
     return InviteRow(
-        id=p.id, token=p.token, email=p.email,
+        id=p.id, email=p.email,
         role="admin" if p.workspace_role == WS_ROLE_ADMIN else "bot_admin",
         bots=bots, invited_by_email=inviter.email if inviter else None,
         created_at=p.created_at, expires_at=p.expires_at,
-        invite_url=build_accept_url(p.token) if p.token else None,
     )
 
 
@@ -265,14 +262,23 @@ def rename_workspace(ws_ref: str, payload: WorkspacePatch, admin: AdminUserModel
 @audited_change
 def delete_workspace(ws_ref: str, admin: AdminUserModel = Depends(get_admin)):
     """Superadmin only, and only once it has no live bots."""
+    from services.auth.email_codes import remove_orphan_signup_credential
+
     ws = _resolve(ws_ref)
     require_superadmin(admin)
-    if Bots.count_live_in_workspace(ws.id):
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "workspace_has_bots"})
     with DB.atomic():
-        for p in PendingAdmins.list_pending_for_workspace(ws.id):
+        # Lock first, then count: bot creation takes the same lock before
+        # inserting, so a bot can't appear between the check and the delete.
+        if not Workspaces.lock_live(ws.id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "workspace_not_found"})
+        if Bots.count_live_in_workspace(ws.id):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={"code": "workspace_has_bots"})
+        revoked = PendingAdmins.list_pending_for_workspace(ws.id)
+        for p in revoked:
             PendingAdmins.mark_revoked(p.id, admin.id)
         Workspaces.soft_delete(ws.id)
+        for p in revoked:
+            remove_orphan_signup_credential(p.email, reason="workspace_deleted")
     audit("workspace.deleted", admin_id=admin.id, target_type="workspace", target_id=ws.id,
           payload={"slug": ws.slug})
 
@@ -391,7 +397,6 @@ def invite(ws_ref: str, payload: InviteRequest, admin: AdminUserModel = Depends(
     """Invite one or more emails. Superadmin: ``role`` admin or bot_admin.
     Workspace Admin: bot_admin only, in their own workspace. Each address
     gets its own result; authority and the bot list are checked once."""
-    from services.invite_email import build_accept_url
     from services.workspace_invites import InviteError, invite_many
 
     ws = _resolve(ws_ref)
@@ -405,10 +410,7 @@ def invite(ws_ref: str, payload: InviteRequest, admin: AdminUserModel = Depends(
             raise deny(admin, e.code, detail={"code": e.code, **e.extra}, workspace_id=ws.id)
         raise HTTPException(status_code=e.status_code, detail={"code": e.code, **e.extra})
     return InviteResponse(results=[
-        InviteResult(
-            email=o.email, status=o.status, email_queued=o.email_queued,
-            invite_url=build_accept_url(o.pending.token) if o.pending and o.pending.token else None,
-        )
+        InviteResult(email=o.email, status=o.status, email_queued=o.email_queued)
         for o in outcomes
     ])
 
@@ -434,13 +436,15 @@ def revoke_invite(ws_ref: str, invite_id: str, admin: AdminUserModel = Depends(g
     PendingAdmins.mark_revoked(p.id, admin.id)
     audit("invite.revoked", admin_id=admin.id, target_type="pending_admin", target_id=p.id,
           payload={"email": p.email, "workspace_id": ws.id})
+    from services.auth.email_codes import remove_orphan_signup_credential
+
+    remove_orphan_signup_credential(p.email, reason="invite_revoked")
 
 
 @router.post("/workspaces/{ws_ref}/invites/{invite_id}/resend", response_model=InviteResult)
 @audited_change
 def resend_invite(ws_ref: str, invite_id: str, admin: AdminUserModel = Depends(get_admin)):
     from routes.admin_admins import can_manage_invite
-    from services.invite_email import build_accept_url
     from services.workspace_invites import send_invite_email
 
     ws = _resolve(ws_ref)
@@ -453,5 +457,4 @@ def resend_invite(ws_ref: str, invite_id: str, admin: AdminUserModel = Depends(g
     queued = send_invite_email(p, admin)
     audit("invite.resent", admin_id=admin.id, target_type="pending_admin", target_id=p.id,
           payload={"email": p.email, "workspace_id": ws.id})
-    return InviteResult(email=p.email, status="resent", email_queued=queued,
-                        invite_url=build_accept_url(p.token) if p.token else None)
+    return InviteResult(email=p.email, status="resent", email_queued=queued)

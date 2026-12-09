@@ -12,7 +12,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Copy, Mail, RotateCw, Trash2, UserPlus } from "lucide-react";
+import { Mail, RotateCw, Trash2, UserPlus } from "lucide-react";
 import AdminShell from "@/components/AdminShell";
 import Modal from "@/components/Modal";
 import {
@@ -30,6 +30,7 @@ const RESULT_LABEL: Record<InviteResult["status"], string> = {
   invited: "Invited",
   updated: "Invite updated and re-sent",
   already_member: "Already has this access",
+  already_invited: "Already invited as Workspace Admin by the superadmin",
   is_superadmin: "Is the superadmin (not invitable)",
   invalid: "Not a valid email address",
   resent: "Re-sent",
@@ -135,19 +136,9 @@ export default function WorkspaceMembersPage() {
     if (!wsId) return;
     try {
       const r = await api.resendWorkspaceInvite(wsId, inv.id);
-      setNotice(r.email_queued ? `Invitation re-sent to ${inv.email}.` : "Email isn't configured; copy the link instead.");
+      setNotice(r.email_queued ? `Invitation re-sent to ${inv.email}.` : "The email couldn't be sent: email isn't set up on the server.");
     } catch (err) {
       setError(errorText(err, "Resend failed"));
-    }
-  }
-
-  async function copyLink(url: string | null) {
-    if (!url) return;
-    try {
-      await navigator.clipboard.writeText(url);
-      setNotice("Invitation link copied.");
-    } catch {
-      window.prompt("Copy the invitation link:", url);
     }
   }
 
@@ -292,10 +283,6 @@ export default function WorkspaceMembersPage() {
                       </td>
                       <td>
                         <div className="row" style={{ gap: 4 }}>
-                          <button className="ghost compact" onClick={() => copyLink(inv.invite_url)}
-                                  disabled={!inv.invite_url} aria-label={`Copy link for ${inv.email}`}>
-                            <Copy size={13} strokeWidth={1.75} />
-                          </button>
                           {manageable && (
                             <>
                               <button className="ghost compact" onClick={() => onResend(inv)}
@@ -463,9 +450,10 @@ function InviteModal({
             {results.map((r) => (
               <li key={r.email} style={{ marginBottom: 4 }}>
                 <strong>{r.email}</strong> — {RESULT_LABEL[r.status] ?? r.status}
-                {(r.status === "invited" || r.status === "updated") && !r.email_queued && r.invite_url && (
+                {(r.status === "invited" || r.status === "updated") && !r.email_queued && (
                   <div className="muted" style={{ fontSize: 12 }}>
-                    Email isn&apos;t configured. Share this link: <code style={{ wordBreak: "break-all" }}>{r.invite_url}</code>
+                    The email couldn&apos;t be sent: email isn&apos;t set up on the server. Someone
+                    who already has an account can still sign in to see the invitation.
                   </div>
                 )}
               </li>

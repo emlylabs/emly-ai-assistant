@@ -298,7 +298,9 @@ def create_workspace_template(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "workspace_not_found"})
         target_ws_id = ws.id
         require_bot_creator(admin, target_ws_id)
-    if len(WorkspaceBotTemplates.list()) >= MAX_WORKSPACE_TEMPLATES:
+    # Per workspace (global templates have their own allowance), so one
+    # workspace can't use up everyone's.
+    if WorkspaceBotTemplates.count_in(target_ws_id) >= MAX_WORKSPACE_TEMPLATES:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail={"code": "template_limit", "limit": MAX_WORKSPACE_TEMPLATES})
     config = payload.config_json

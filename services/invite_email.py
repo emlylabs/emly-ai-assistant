@@ -191,7 +191,8 @@ def _send_invite_email(payload: dict, ref: Optional[str] = None) -> None:
 
 
 def sweep_expired_invites() -> int:
-    """Scheduler job: mark pending invites past ``expires_at`` as expired.
+    """Scheduler job: mark pending invites past ``expires_at`` as expired,
+    then remove signup passwords no open invitation can use any more.
     Module-level so APScheduler can store it by import path."""
     from models.pending_admins import PendingAdmins
 
@@ -202,4 +203,12 @@ def sweep_expired_invites() -> int:
         return 0
     if n:
         log.info("Marked %d invite(s) expired by sweep", n)
+    try:
+        from services.auth.email_codes import sweep_orphan_signup_credentials
+
+        removed = sweep_orphan_signup_credentials()
+        if removed:
+            log.info("Removed %d unused signup password(s)", removed)
+    except Exception:
+        log.exception("signup password cleanup failed")
     return n

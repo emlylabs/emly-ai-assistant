@@ -81,6 +81,12 @@ class WorkspaceBotTemplatesTable:
         )
         return [_row_to_model(r) for r in rows]
 
+    def count_in(self, workspace_id: Optional[str]) -> int:
+        """Templates stored in one workspace (``None``: the global ones)."""
+        cond = (WorkspaceBotTemplate.workspace_id.is_null() if workspace_id is None
+                else WorkspaceBotTemplate.workspace_id == workspace_id)
+        return WorkspaceBotTemplate.select().where(cond).count()
+
     def get_by_id(self, id: str) -> Optional[WorkspaceBotTemplateModel]:
         try:
             return _row_to_model(WorkspaceBotTemplate.get(WorkspaceBotTemplate.id == id))

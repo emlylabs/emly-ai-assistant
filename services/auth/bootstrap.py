@@ -161,8 +161,9 @@ def enforce_single_superadmin() -> None:
       Admin of the Default workspace so they keep reaching the existing
       bots. Each change is audited.
     * It doesn't exist yet (first sign-in pending, or the env names a
-      person with no account) → nothing is changed, so the app can't end
-      up with no superadmin; a warning is logged if several exist.
+      person with no account), or it is disabled → nothing is changed, so
+      the app can't end up with nobody able to act as superadmin; a
+      warning is logged.
     """
     from models.admin_users import AdminUser, AdminUsers
 
@@ -173,8 +174,14 @@ def enforce_single_superadmin() -> None:
         )
     )
     owner = AdminUsers.get_by_email(email) if email else None
-    if owner is None:
-        if len(supers) > 1:
+    if owner is None or not owner.is_active:
+        if owner is not None:
+            log.warning(
+                "[BOOTSTRAP] the AUTH_BOOTSTRAP_SUPERADMIN_EMAIL account is disabled; "
+                "leaving %d superadmin(s) unchanged. Enable it to enforce a single superadmin.",
+                len(supers),
+            )
+        elif len(supers) > 1:
             log.warning(
                 "[BOOTSTRAP] %d superadmins exist but AUTH_BOOTSTRAP_SUPERADMIN_EMAIL %s; "
                 "leaving them unchanged", len(supers),

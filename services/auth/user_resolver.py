@@ -446,6 +446,8 @@ def _migrate_bootstrap_credential(email: str, admin_id: str) -> None:
         admin_id=admin_id,
         password_hash=sentinel_hash,
         must_change=sentinel_row.must_change if sentinel_row is not None else False,
+        # A move, not a new password: keep the time so sessions survive.
+        password_set_at=sentinel_row.password_set_at if sentinel_row is not None else None,
     )
     LocalCredentials.delete(sentinel_id)
     log.info("Migrated bootstrap credential onto admin_id=%s", admin_id)

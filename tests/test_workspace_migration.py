@@ -14,7 +14,7 @@ from peewee_migrate import Router
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
 
-def test_upgrade_moves_everything_into_default(tmp_path):
+def test_upgrade_moves_everything_into_default(tmp_path, caplog):
     db = pw.SqliteDatabase(str(tmp_path / "up.db"))
     Router(db, migrate_dir=MIGRATIONS).run("014_crm_connections")
 
@@ -47,8 +47,16 @@ def test_upgrade_moves_everything_into_default(tmp_path):
     )
 
     router = Router(db, migrate_dir=MIGRATIONS)
-    router.run()
+    with caplog.at_level("WARNING"):
+        router.run()
     assert router.diff == []
+    # Former owners are told about, by id only (no emails in logs).
+    downgrades = [r.getMessage() for r in caplog.records if "016_workspaces" in r.getMessage()]
+    assert any("adm-1" in m and "Bot Admin" in m for m in downgrades)
+    assert not any("adm-2" in m for m in downgrades)  # was a viewer, not an owner
+    assert not any("@x.example" in m for m in downgrades)
+    # 017: the emailed-code table exists.
+    assert db.execute_sql("SELECT COUNT(*) FROM admin_email_code").fetchone() == (0,)
 
     def one(sql):
         return db.execute_sql(sql).fetchall()
