@@ -36,7 +36,7 @@ from peewee import (
     TextField,
 )
 from playhouse.shortcuts import model_to_dict
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 
 from db.db import DB
 
@@ -61,6 +61,9 @@ ALL_STATUSES = (
 # Kind enum constants — see module docstring.
 KIND_SPACE_INVITE = "space_invite"
 KIND_SUPERADMIN_LEGACY = "superadmin_legacy"
+# 016_workspaces: invite into a workspace as Workspace Admin
+# (``workspace_role="admin"``) or Bot Admin (``"member"`` + bot grants).
+KIND_WORKSPACE_INVITE = "workspace_invite"
 
 
 class PendingAdmin(Model):
@@ -80,6 +83,9 @@ class PendingAdmin(Model):
     target_bot_id = CharField(max_length=64, null=True)
     responded_at = DateTimeField(null=True)
     responded_by = CharField(max_length=64, null=True)
+    # 016_workspaces
+    target_workspace_id = CharField(max_length=64, null=True)
+    workspace_role = CharField(max_length=32, null=True)
 
     class Meta:
         database = DB
@@ -96,12 +102,17 @@ class PendingAdminModel(BaseModel):
     expires_at: Optional[datetime] = None
     consumed_at: Optional[datetime] = None
     consumed_by: Optional[str] = None
-    token: Optional[str] = None
+    # The invitation link's secret. Never serialized (``exclude=True``), so
+    # no API response built from this model leaks it; only the invitee's
+    # own views (``routes.admin_admins.InviteByTokenView``) set it explicitly.
+    token: Optional[str] = Field(default=None, exclude=True)
     status: str = STATUS_PENDING
     kind: str = KIND_SUPERADMIN_LEGACY
     target_bot_id: Optional[str] = None
     responded_at: Optional[datetime] = None
     responded_by: Optional[str] = None
+    target_workspace_id: Optional[str] = None
+    workspace_role: Optional[str] = None
 
 
 def _now() -> datetime:
@@ -136,6 +147,8 @@ def _to_pydantic(row: PendingAdmin) -> PendingAdminModel:
         target_bot_id=data.get("target_bot_id"),
         responded_at=data.get("responded_at"),
         responded_by=data.get("responded_by"),
+        target_workspace_id=data.get("target_workspace_id"),
+        workspace_role=data.get("workspace_role"),
     )
 
 
@@ -167,6 +180,8 @@ class PendingAdminsTable:
         kind: str = KIND_SUPERADMIN_LEGACY,
         token: Optional[str] = None,
         target_bot_id: Optional[str] = None,
+        target_workspace_id: Optional[str] = None,
+        workspace_role: Optional[str] = None,
     ) -> PendingAdminModel:
         row_id = f"pend-{uuid.uuid4()}"
         # Default TTL — keeps stale invites from accumulating forever.
@@ -194,6 +209,8 @@ class PendingAdminsTable:
             status=STATUS_PENDING,
             kind=kind,
             target_bot_id=target_bot_id,
+            target_workspace_id=target_workspace_id,
+            workspace_role=workspace_role,
         )
         return _to_pydantic(PendingAdmin.get(PendingAdmin.id == row_id))
 
@@ -221,6 +238,58 @@ class PendingAdminsTable:
             token=secrets.token_urlsafe(32),
             target_bot_id=target_bot_id,
         )
+
+    def create_workspace_invite(
+        self,
+        *,
+        email: str,
+        invited_by: Optional[str],
+        workspace_id: str,
+        workspace_role: str,
+        bot_assignments: Optional[List[dict]] = None,
+    ) -> PendingAdminModel:
+        """Tokenised workspace invite. ``bot_assignments``
+        (``[{"bot_id", "role"}]``) become Bot Admin grants on accept;
+        empty for Workspace Admins, who reach every bot anyway."""
+        return self.create(
+            email=email,
+            invited_by=invited_by,
+            is_superadmin=False,
+            bot_assignments=list(bot_assignments or []),
+            kind=KIND_WORKSPACE_INVITE,
+            token=secrets.token_urlsafe(32),
+            target_workspace_id=workspace_id,
+            workspace_role=workspace_role,
+        )
+
+    def update_workspace_invite(
+        self, row_id: str, *, invited_by: str, workspace_role: str,
+        bot_assignments: Optional[List[dict]] = None, expires_at: Optional[datetime] = None,
+    ) -> Optional[PendingAdminModel]:
+        """Re-inviting the same email to the same workspace updates the
+        pending row instead of creating a second one. The re-inviter
+        becomes the inviter (authority is re-checked against them at
+        sign-in and accept), and the token is replaced so links from
+        earlier emails stop working."""
+        updates: dict = {
+            "invited_by": invited_by,
+            "workspace_role": workspace_role,
+            "bot_assignments": json.dumps(list(bot_assignments or [])),
+            "token": secrets.token_urlsafe(32),
+        }
+        if expires_at is not None:
+            updates["expires_at"] = expires_at
+        PendingAdmin.update(**updates).where(PendingAdmin.id == row_id).execute()
+        return self.get_by_id(row_id)
+
+    def list_pending_for_workspace(self, workspace_id: str) -> List[PendingAdminModel]:
+        rows = (
+            PendingAdmin.select()
+            .where((PendingAdmin.target_workspace_id == workspace_id)
+                   & (PendingAdmin.status == STATUS_PENDING))
+            .order_by(PendingAdmin.created_at.desc())
+        )
+        return [_to_pydantic(r) for r in rows if not _expired(r)]
 
     def get_by_id(self, row_id: str) -> Optional[PendingAdminModel]:
         try:

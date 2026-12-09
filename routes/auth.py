@@ -363,6 +363,37 @@ def _state_started_here(request: Request, state: str) -> bool:
 # -------- routes --------
 
 
+def _invite_login_params(return_to: str | None) -> dict:
+    """Sign-in hints for someone who clicked an invitation email.
+
+    ``return_to`` is ``/accept-invite?token=…``. For an open invite we add
+    ``login_hint`` (the invited address; standard OIDC, external IdPs use
+    it too) and, for the built-in issuer only, ``invite`` so its login
+    page can offer "Create your account" to an invitee with no password.
+    The token never goes to an external IdP."""
+    if not return_to or "/accept-invite" not in return_to:
+        return {}
+    from urllib.parse import parse_qs, urlsplit
+
+    token = (parse_qs(urlsplit(return_to).query).get("token") or [""])[0]
+    if not token or len(token) > 128:
+        return {}
+    try:
+        from models.pending_admins import STATUS_PENDING, PendingAdmins
+
+        pending = PendingAdmins.get_by_token(token)
+    except Exception:
+        return {}
+    if pending is None or pending.status != STATUS_PENDING:
+        return {}
+    from services.auth.factory import issuer_is_embedded
+
+    params = {"login_hint": pending.email}
+    if issuer_is_embedded():
+        params["invite"] = token
+    return params
+
+
 @router.get("/auth/login", include_in_schema=False)
 @limiter.limit(limit_for("auth_login"))
 async def login(
@@ -402,9 +433,11 @@ async def login(
                 oauth_state.state, host, _TENANT_CALLBACK_PATH, secret
             )
 
+    extra = _invite_login_params(return_to)
     try:
         url = provider.authorize_url(
-            oauth_state, _redirect_uri(request), state_override=state_override
+            oauth_state, _redirect_uri(request), state_override=state_override,
+            extra_params=extra or None,
         )
     except Exception:
         log.exception("Could not build the IdP authorize URL (sign-in server unreachable?)")
@@ -503,11 +536,12 @@ async def callback(
     # they came in via a token-bearing link, in which case ``return_to``
     # already points at ``/accept-invite?token=...`` and we honour it.
     try:
-        from models.pending_admins import KIND_SPACE_INVITE, PendingAdmins
+        from models.pending_admins import KIND_SPACE_INVITE, KIND_WORKSPACE_INVITE, PendingAdmins
 
-        space_invites = PendingAdmins.list_pending_for_email(
-            admin.email, kind=KIND_SPACE_INVITE
-        )
+        space_invites = [
+            p for p in PendingAdmins.list_pending_for_email(admin.email)
+            if p.kind in (KIND_SPACE_INVITE, KIND_WORKSPACE_INVITE)
+        ]
     except Exception:
         space_invites = []
     if space_invites:
@@ -595,10 +629,36 @@ async def logout(
 async def me(admin = Depends(get_admin)):
     """Returns the resolved admin row + memberships. The UI calls this on app
     boot to know who's signed in and what they can access."""
+    return me_payload(admin)
+
+
+def me_payload(admin) -> dict:
+    """The ``/auth/me`` body. Also returned by the BFF's refresh-claims
+    call (``routes.bff_auth``) so both describe the admin the same way."""
     from models.admin_bot_memberships import AdminBotMemberships
-    from services.authz import can_create_bots
+    from models.bots import Bot
+    from models.workspaces import Workspaces
+    from services.authz import can_create_bots, visible_bot_ids, visible_workspace_ids, workspace_role
 
     memberships = AdminBotMemberships.list_for_admin(admin.id)
+    workspaces = []
+    for ws_id in visible_workspace_ids(admin):
+        ws = Workspaces.get(ws_id)
+        if ws is None:
+            continue
+        role = workspace_role(admin, ws_id)
+        workspaces.append({
+            "id": ws.id,
+            "slug": ws.slug,
+            "name": ws.name,
+            # superadmin | admin (Workspace Admin) | member (Bot Admin)
+            "role": role,
+            "bot_count": len(visible_bot_ids(admin, ws_id)),
+        })
+    bot_ws = {}
+    if memberships:
+        for r in Bot.select(Bot.id, Bot.workspace_id).where(Bot.id.in_([m.bot_id for m in memberships])):
+            bot_ws[r.id] = r.workspace_id
     return {
         "id": admin.id,
         "email": admin.email,
@@ -610,9 +670,12 @@ async def me(admin = Depends(get_admin)):
         "email_verified": admin.email_verified,
         "last_login_at": admin.last_login_at.isoformat() if admin.last_login_at else None,
         "memberships": [
-            {"bot_id": m.bot_id, "role": m.role}
+            {"bot_id": m.bot_id, "role": "admin" if m.role == "owner" else m.role,
+             "workspace_id": bot_ws.get(m.bot_id)}
             for m in memberships
         ],
-        # Lets the UI hide "Create bot" when BOT_CREATION doesn't allow it.
+        "workspaces": workspaces,
+        # Superadmin or Workspace Admin somewhere; per workspace, use
+        # ``workspaces[].role``.
         "can_create_bots": can_create_bots(admin),
     }

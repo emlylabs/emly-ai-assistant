@@ -66,6 +66,8 @@ class Bot(Model):
     is_default = IntegerField(default=0)
     default_for_admin_id = CharField(max_length=64, null=True)
     default_renamed = IntegerField(default=0)
+    # 016_workspaces: the workspace this bot belongs to.
+    workspace_id = CharField(max_length=64, null=True, index=True)
     created_at = DateTimeField()
     updated_at = DateTimeField()
     deleted_at = DateTimeField(null=True)
@@ -98,6 +100,7 @@ class BotModel(BaseModel):
     is_default: bool = False
     default_for_admin_id: Optional[str] = None
     default_renamed: bool = False
+    workspace_id: Optional[str] = None
     created_at: datetime
     updated_at: datetime
     deleted_at: Optional[datetime] = None
@@ -143,7 +146,12 @@ class BotsTable:
         config_schema_version: int = 1,
         is_default: bool = False,
         default_for_admin_id: Optional[str] = None,
+        workspace_id: Optional[str] = None,
     ) -> BotModel:
+        if workspace_id is None:
+            from models.workspaces import Workspaces
+
+            workspace_id = Workspaces.ensure_default().id
         now = datetime.utcnow()
         Bot.create(
             id=id,
@@ -159,6 +167,7 @@ class BotsTable:
             is_default=is_default,
             default_for_admin_id=default_for_admin_id,
             default_renamed=False,
+            workspace_id=workspace_id,
             created_at=now,
             updated_at=now,
         )
@@ -203,6 +212,20 @@ class BotsTable:
             .order_by(Bot.created_at)
         )
         return [_row_to_model(r) for r in rows]
+
+    def list_live_in_workspace(self, workspace_id: str) -> List[BotModel]:
+        """Non-deleted bots (active or paused) in one workspace."""
+        rows = (
+            Bot.select()
+            .where((Bot.workspace_id == workspace_id) & (Bot.is_deleted == False))  # noqa: E712
+            .order_by(Bot.created_at)
+        )
+        return [_row_to_model(r) for r in rows]
+
+    def count_live_in_workspace(self, workspace_id: str) -> int:
+        return Bot.select().where(
+            (Bot.workspace_id == workspace_id) & (Bot.is_deleted == False)  # noqa: E712
+        ).count()
 
     def update_config(
         self,

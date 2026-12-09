@@ -161,8 +161,19 @@ def test_admin_update_records_before_after(env):
     from models.admin_users import AdminUsers
 
     target = AdminUsers.insert(id="adm-target", email="t@x.example", is_active=True, is_superadmin=False)
-    r = env.client.patch(f"/api/admin/admins/{target.id}", json={"is_superadmin": True})
+    r = env.client.patch(f"/api/admin/admins/{target.id}", json={"is_active": False})
     assert r.status_code == 200, r.text
     row = _row("admin.updated")
     _assert_meta(row, env.actor)
-    assert row.payload["changed"] == {"is_superadmin": {"before": False, "after": True}}
+    assert row.payload["changed"] == {"is_active": {"before": True, "after": False}}
+
+
+def test_superadmin_flag_cannot_be_changed(env):
+    """Single superadmin (bootstrap config): PATCH can't grant the flag."""
+    from models.admin_users import AdminUsers
+
+    target = AdminUsers.insert(id="adm-target2", email="t2@x.example", is_active=True)
+    r = env.client.patch(f"/api/admin/admins/{target.id}", json={"is_superadmin": True})
+    assert r.status_code == 400
+    assert r.json()["detail"]["code"] == "superadmin_is_bootstrap_only"
+    assert AdminUsers.get_by_id(target.id).is_superadmin is False

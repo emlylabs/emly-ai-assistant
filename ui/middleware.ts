@@ -33,6 +33,7 @@ const PROTECTED_PREFIXES = [
   "/bots",
   "/admins",
   "/workspace",
+  "/workspaces",
   "/accept-invite",
   "/users",
   "/conversations",

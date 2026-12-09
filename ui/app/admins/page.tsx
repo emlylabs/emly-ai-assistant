@@ -1,28 +1,24 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { ChevronRight, UserPlus } from "lucide-react";
+import { ChevronRight } from "lucide-react";
 import AdminShell from "@/components/AdminShell";
-import { AdminUser, PendingAdmin, api } from "@/lib/api";
+import { AdminListItem, PendingAdmin, api } from "@/lib/api";
 
 /**
- * Admins overview — superadmin-only.
+ * Users — superadmin-only overview of every account.
  *
- * The legacy invite-by-token flow is gone. Admins are now pre-staged in
- * `pending_admin` and consumed on first matching IdP login. This page
- * exposes the create/list/revoke flow and a quick view of active admins.
+ * People join through workspace invitations (Workspaces → Members); this
+ * page lists accounts with their workspace roles, lets the superadmin
+ * disable/enable them, and revoke outstanding invitations. The superadmin
+ * itself is configured (AUTH_BOOTSTRAP_SUPERADMIN_EMAIL), never granted here.
  */
 export default function AdminsPage() {
-  const [admins, setAdmins] = useState<AdminUser[]>([]);
+  const [admins, setAdmins] = useState<AdminListItem[]>([]);
   const [pending, setPending] = useState<PendingAdmin[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-
-  const [inviteEmail, setInviteEmail] = useState("");
-  const [inviteAsSuper, setInviteAsSuper] = useState(false);
-  const [inviteSubmitting, setInviteSubmitting] = useState(false);
-  const [inviteResult, setInviteResult] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -42,30 +38,6 @@ export default function AdminsPage() {
     refresh();
   }, [refresh]);
 
-  async function onInvite(e: FormEvent) {
-    e.preventDefault();
-    setInviteSubmitting(true);
-    setInviteResult(null);
-    setError(null);
-    try {
-      await api.createPendingAdmin({
-        email: inviteEmail,
-        is_superadmin: inviteAsSuper,
-        bot_assignments: [],
-      });
-      setInviteResult(
-        `${inviteEmail} is staged. They'll be activated automatically on their first sign-in via the configured identity provider.`
-      );
-      setInviteEmail("");
-      setInviteAsSuper(false);
-      await refresh();
-    } catch (err: any) {
-      setError(err?.message ?? "Invite failed");
-    } finally {
-      setInviteSubmitting(false);
-    }
-  }
-
   async function onRevoke(email: string) {
     if (!confirm(`Revoke pending invite for ${email}?`)) return;
     try {
@@ -76,18 +48,9 @@ export default function AdminsPage() {
     }
   }
 
-  async function onSetActive(admin: AdminUser, value: boolean) {
+  async function onSetActive(admin: AdminListItem, value: boolean) {
     try {
       await api.updateAdmin(admin.id, { is_active: value });
-      await refresh();
-    } catch (err: any) {
-      setError(err?.message ?? "Failed to update admin");
-    }
-  }
-
-  async function onSetSuperadmin(admin: AdminUser, value: boolean) {
-    try {
-      await api.updateAdmin(admin.id, { is_superadmin: value });
       await refresh();
     } catch (err: any) {
       setError(err?.message ?? "Failed to update admin");
@@ -97,50 +60,20 @@ export default function AdminsPage() {
   return (
     <AdminShell>
       <div className="header">
-        <h1>Admins</h1>
+        <div>
+          <h1>Users</h1>
+          <div className="muted" style={{ fontSize: 13, marginTop: 4 }}>
+            To add someone, invite them from a workspace&apos;s{" "}
+            <Link href="/workspace/members">Members</Link> page.
+          </div>
+        </div>
       </div>
 
       {error && <div className="error">{error}</div>}
 
       <div className="stack">
         <div className="card">
-          <h2 style={{ marginTop: 0 }}>Stage a new admin</h2>
-          <form onSubmit={onInvite}>
-            <div className="row" style={{ alignItems: "flex-end" }}>
-              <div className="field field-grow" style={{ marginBottom: 0 }}>
-                <label htmlFor="invite-email">Email</label>
-                <input
-                  id="invite-email"
-                  type="email"
-                  required
-                  placeholder="teammate@example.com"
-                  value={inviteEmail}
-                  onChange={(e) => setInviteEmail(e.target.value)}
-                />
-              </div>
-              <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={inviteAsSuper}
-                  onChange={(e) => setInviteAsSuper(e.target.checked)}
-                />
-                Superadmin
-              </label>
-              <button type="submit" disabled={inviteSubmitting}>
-                <UserPlus strokeWidth={1.75} />
-                {inviteSubmitting ? "Staging…" : "Stage invite"}
-              </button>
-            </div>
-          </form>
-          {inviteResult && (
-            <div className="success" style={{ marginTop: 16 }}>
-              {inviteResult}
-            </div>
-          )}
-        </div>
-
-        <div className="card">
-          <h2 style={{ marginTop: 0 }}>Active admins</h2>
+          <h2 style={{ marginTop: 0 }}>Accounts</h2>
           {loading ? (
             <p className="muted">Loading…</p>
           ) : (
@@ -148,7 +81,7 @@ export default function AdminsPage() {
               <thead>
                 <tr>
                   <th>Email</th>
-                  <th>Role</th>
+                  <th>Workspaces</th>
                   <th>Bots</th>
                   <th>Status</th>
                   <th>Last sign-in</th>
@@ -167,14 +100,19 @@ export default function AdminsPage() {
                       </Link>
                     </td>
                     <td data-label="Role">
-                      <label style={{ display: "inline-flex", gap: 4, alignItems: "center" }}>
-                        <input
-                          type="checkbox"
-                          checked={u.is_superadmin}
-                          onChange={(e) => onSetSuperadmin(u, e.target.checked)}
-                        />
-                        superadmin
-                      </label>
+                      {u.is_superadmin ? (
+                        <span className="tag">Superadmin</span>
+                      ) : u.workspaces.length === 0 ? (
+                        <span className="muted">No workspace</span>
+                      ) : (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                          {u.workspaces.map((w) => (
+                            <span key={w.workspace_id} className="tag muted" title={w.workspace_id}>
+                              {w.workspace_name} · {w.role === "admin" ? "Workspace Admin" : "Bot Admin"}
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     <td data-label="Bots">
                       <Link
@@ -199,9 +137,11 @@ export default function AdminsPage() {
                       {u.last_login_at ? new Date(u.last_login_at).toLocaleString() : "never"}
                     </td>
                     <td style={{ textAlign: "right" }}>
-                      <button className="ghost" onClick={() => onSetActive(u, !u.is_active)}>
-                        {u.is_active ? "Disable" : "Enable"}
-                      </button>
+                      {!u.is_superadmin && (
+                        <button className="ghost" onClick={() => onSetActive(u, !u.is_active)}>
+                          {u.is_active ? "Disable" : "Enable"}
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -231,7 +171,11 @@ export default function AdminsPage() {
                   <tr key={p.id}>
                     <td data-label="Email">
                       {p.email}
-                      {p.is_superadmin && <span className="tag" style={{ marginLeft: 6 }}>superadmin</span>}
+                      {p.kind === "workspace_invite" && (
+                        <span className="tag muted" style={{ marginLeft: 6 }}>
+                          {p.workspace_role === "admin" ? "Workspace Admin" : "Bot Admin"}
+                        </span>
+                      )}
                     </td>
                     <td data-label="Created" className="muted">{new Date(p.created_at).toLocaleString()}</td>
                     <td data-label="Bot assignments" className="muted">

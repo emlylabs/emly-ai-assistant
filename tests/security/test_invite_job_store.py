@@ -25,7 +25,8 @@ def invite(isolated_db, monkeypatch):
 
     monkeypatch.setenv("PUBLIC_BASE_URL", "https://emly.example.com/")
     queued, sent = [], []
-    monkeypatch.setattr(invite_email.scheduler, "add_job", lambda fn, args: queued.append((fn, args)))
+    monkeypatch.setattr(invite_email.scheduler, "add_job",
+                        lambda fn, args, **kw: queued.append((fn, args, kw)))
     monkeypatch.setattr(invite_email, "_send_invite_email",
                         lambda payload, ref=None: sent.append(payload))
     inviter = AdminUsers.insert(id=f"adm-{uuid.uuid4().hex[:6]}", email="owner@corp.example",
@@ -37,20 +38,20 @@ def invite(isolated_db, monkeypatch):
 
 
 def _queue(pending, inviter):
-    from routes.admin_admins import _try_send_invite_email
+    from services.invite_email import schedule_invite_email
 
-    _try_send_invite_email(pending=pending, inviter=inviter, space_name="HR", role="viewer")
+    schedule_invite_email(pending_id=pending.id, inviter_id=inviter.id, space_name="HR", role="viewer")
 
 
 def _run(queued):
-    (fn, args), = queued
+    (fn, args, _), = queued
     fn(*args)
 
 
 def test_job_arguments_hold_no_token_or_addresses(invite):
     pending, inviter, queued, _ = invite
     _queue(pending, inviter)
-    (_, args), = queued
+    (_, args, _), = queued
     stored = json.dumps(args)
     for secret in (pending.token, "new.hire@corp.example", "owner@corp.example", "accept-invite"):
         assert secret not in stored
@@ -107,3 +108,18 @@ def test_jobs_queued_before_the_change_still_send(isolated_db, monkeypatch):
     invite_email._send_invite_email({"email": "a@corp.example", "space_name": "HR",
                                      "accept_url": "https://x/accept-invite?token=t"})
     assert sent == ["a@corp.example"]
+
+
+def test_job_runs_later_and_tolerates_a_slow_job_store(invite):
+    """Run 'now' with APScheduler's 1 s misfire grace dropped invites when
+    saving the job took longer than that (seen: ~7 s on a slow volume)."""
+    from datetime import datetime, timedelta, timezone
+
+    from config import INVITE_EMAIL_DELAY_SECONDS
+
+    pending, inviter, queued, _ = invite
+    before = datetime.now(timezone.utc)
+    _queue(pending, inviter)
+    (_, _, kw), = queued
+    assert kw["run_date"] >= before + timedelta(seconds=INVITE_EMAIL_DELAY_SECONDS)
+    assert kw["misfire_grace_time"] >= 600

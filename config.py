@@ -162,6 +162,10 @@ EMAIL_FROM = os.getenv("EMAIL_FROM")
 # EMAIL_SEND_DELAY_SECONDS after the job is saved.
 EMAIL_DELAY_IN_MINUTES =  int(os.getenv("EMAIL_DELAY_IN_MINUTES", 5))
 EMAIL_SEND_DELAY_SECONDS = int(os.getenv("EMAIL_SEND_DELAY_SECONDS", 10))
+# Invitation emails go this long after the invite is saved. Saving a job to
+# the on-disk job store can take seconds on slow volumes, and a job whose
+# run time has already passed by then was skipped as a misfire.
+INVITE_EMAIL_DELAY_SECONDS = int(os.getenv("INVITE_EMAIL_DELAY_SECONDS", 20))
 PROCESS_POOL_SIZE = int(os.getenv("PROCESS_POOL_SIZE", 4))
 MAX_JOB_INSTANCES = int(os.getenv("MAX_JOB_INSTANCES", 4))
 

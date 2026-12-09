@@ -128,7 +128,9 @@ def erase_api(isolated_db):
     def as_role(role: str):
         admin = AdminUsers.insert(id=_uid("adm"), email=f"{_uid('a')}@example.com", is_active=True,
                                   is_superadmin=False)
-        AdminBotMemberships.grant(id=_uid("mbr"), admin_id=admin.id, bot_id=bot.id, role=role)
+        from tests._roles import grant_role
+
+        grant_role(admin.id, bot.id, role)
         current["admin"] = admin
         return admin
 
