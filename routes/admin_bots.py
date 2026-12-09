@@ -801,6 +801,15 @@ def list_bot_admins(
         if m.admin_id in seen:
             continue
         a = AdminUsers.get_by_id(m.admin_id)
+        if a is not None and a.is_superadmin:
+            # A grant left from before workspaces (bots they created).
+            # The superadmin reaches every bot anyway: show it as such,
+            # read-only, like a Workspace Admin.
+            out.append(MembershipResponse(admin_id=a.id, bot_id=bot.id, role="superadmin",
+                                          created_at=m.created_at, inherited=True,
+                                          email=a.email if show_contact else None,
+                                          name=a.name if show_contact else None))
+            continue
         out.append(MembershipResponse(
             admin_id=m.admin_id, bot_id=m.bot_id, role="admin" if m.role == "owner" else m.role,
             created_at=m.created_at,
@@ -857,6 +866,19 @@ def grant_membership(
     return MembershipResponse(admin_id=m.admin_id, bot_id=m.bot_id, role=m.role, created_at=m.created_at)
 
 
+def _refuse_locked_grant(admin: AdminUserModel, target_id: str, bot_id: str, action: str) -> None:
+    """The superadmin's grants and your own aren't edited from here (same
+    rule as the workspace members page)."""
+    from services.authz import deny
+
+    target = AdminUsers.get_by_id(target_id)
+    if target is not None and target.is_superadmin:
+        raise deny(admin, f"cannot_{action}_superadmin", bot_id,
+                   detail={"code": f"cannot_{action}_superadmin"})
+    if target_id == admin.id:
+        raise deny(admin, f"cannot_{action}_self", bot_id, detail={"code": f"cannot_{action}_self"})
+
+
 @router.patch("/bots/{slug}/admins/{admin_id}", response_model=MembershipResponse)
 @audited_change
 def update_membership_role(
@@ -873,6 +895,7 @@ def update_membership_role(
     existing = AdminBotMemberships.get(admin_id, bot.id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found")
+    _refuse_locked_grant(admin, admin_id, bot.id, "change")
     AdminBotMemberships.update_role(admin_id, bot.id, payload.role)
     refreshed = AdminBotMemberships.get(admin_id, bot.id)
     audit(
@@ -900,6 +923,7 @@ def revoke_membership(
     existing = AdminBotMemberships.get(admin_id, bot.id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Membership not found")
+    _refuse_locked_grant(admin, admin_id, bot.id, "remove")
     AdminBotMemberships.revoke(admin_id, bot.id)
     audit(
         "membership.revoked",

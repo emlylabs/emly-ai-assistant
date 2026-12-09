@@ -91,7 +91,10 @@ def issue(purpose: str, email: str, *, invite_id: str) -> str:
                                   expires_at=now + CODE_TTL, invite_id=invite_id)
     from services.scheduler import EPHEMERAL_JOBSTORE, scheduler
 
-    scheduler.add_job(send_code_email, args=[purpose, email, code, row.id], jobstore=EPHEMERAL_JOBSTORE)
+    # Grace for a busy scheduler: by default a job more than 1 s late is
+    # dropped, and the code would never arrive. Past its TTL it's useless.
+    scheduler.add_job(send_code_email, args=[purpose, email, code, row.id], jobstore=EPHEMERAL_JOBSTORE,
+                      misfire_grace_time=int(CODE_TTL.total_seconds()))
     return SENT
 
 

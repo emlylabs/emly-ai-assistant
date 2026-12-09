@@ -25,6 +25,7 @@ import { DEFAULT_WORKSPACE_ID } from "@/lib/workspace";
 
 const ROLES: GrantableRole[] = ["admin", "viewer"];
 const ROLE_LABEL: Record<string, string> = {
+  superadmin: "Superadmin",
   owner: "Workspace Admin",
   admin: "Bot Admin",
   viewer: "Viewer",
@@ -248,6 +249,7 @@ export default function BotMembersPage() {
           <tbody>
             {members.map((m) => {
               const inherited = !!m.inherited;
+              const isSuper = m.role === "superadmin";
               const showInline = inlineError?.adminId === m.admin_id;
               return (
                 <tr key={m.admin_id}>
@@ -267,13 +269,16 @@ export default function BotMembersPage() {
                         ))}
                       </select>
                     ) : (
-                      <span className="tag" title={inherited ? "Access comes from the workspace" : undefined}>
+                      <span
+                        className="tag"
+                        title={isSuper ? "Has access to every bot" : inherited ? "Access comes from the workspace" : undefined}
+                      >
                         {ROLE_LABEL[m.role] ?? m.role}
                       </span>
                     )}
                   </td>
                   <td data-label="Added" className="muted" style={{ whiteSpace: "nowrap" }}>
-                    {inherited ? "via workspace" : new Date(m.created_at).toLocaleString()}
+                    {isSuper ? "all bots" : inherited ? "via workspace" : new Date(m.created_at).toLocaleString()}
                   </td>
                   <td style={{ textAlign: "right" }}>
                     {canManage && !inherited && (
@@ -281,7 +286,7 @@ export default function BotMembersPage() {
                         Remove
                       </button>
                     )}
-                    {canManage && inherited && (
+                    {canManage && inherited && !isSuper && (
                       <Link className="ghost compact" href="/workspace/members">Manage in workspace</Link>
                     )}
                     {showInline && inlineError && (

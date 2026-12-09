@@ -30,6 +30,7 @@ from models.pending_admins import PendingAdmins
 from models.workspaces import (
     WORKSPACE_ROLES,
     WS_ROLE_ADMIN,
+    WS_ROLE_MEMBER,
     WorkspaceModel,
     Workspaces,
 )
@@ -96,12 +97,19 @@ class MemberResponse(BaseModel):
     admin_id: str
     email: str
     name: Optional[str] = None
-    # admin (Workspace Admin) | member (Bot Admin)
+    # superadmin | admin (Workspace Admin) | member (Bot Admin). The
+    # superadmin can hold a member row (e.g. bots they created before
+    # workspaces existed) but is always shown as what they are.
     role: str
     is_active: bool
     last_login_at: Optional[datetime] = None
     bots: List[MemberBot] = []
     joined_at: datetime
+    # What the caller may do to this row. Nobody changes or removes the
+    # superadmin or themselves; the routes below enforce the same rules.
+    can_change_role: bool = False
+    can_edit_bots: bool = False
+    can_remove: bool = False
 
 
 class InviteRow(BaseModel):
@@ -195,6 +203,30 @@ def _member_bots(admin_id: str, ws_id: str) -> List[MemberBot]:
             continue
         out.append(MemberBot(slug=b.slug, name=b.name, role="admin" if m.role == "owner" else m.role))
     return out
+
+
+def _member_response(viewer: AdminUserModel, target: AdminUserModel, m, ws_id: str) -> MemberResponse:
+    locked = target.is_superadmin or target.id == viewer.id
+    role = "superadmin" if target.is_superadmin else m.role
+    return MemberResponse(
+        admin_id=target.id, email=target.email, name=target.name, role=role,
+        is_active=target.is_active, last_login_at=target.last_login_at,
+        bots=_member_bots(target.id, ws_id) if role == WS_ROLE_MEMBER else [],
+        joined_at=m.created_at,
+        can_change_role=viewer.is_superadmin and not locked,
+        can_edit_bots=role == WS_ROLE_MEMBER and not locked,
+        can_remove=not locked and (viewer.is_superadmin or m.role == WS_ROLE_MEMBER),
+    )
+
+
+def _refuse_locked_target(admin: AdminUserModel, target: AdminUserModel, ws_id: str, action: str):
+    """Nobody changes or removes the superadmin's or their own membership."""
+    if target.is_superadmin:
+        raise deny(admin, f"cannot_{action}_superadmin",
+                   detail={"code": f"cannot_{action}_superadmin"}, workspace_id=ws_id)
+    if target.id == admin.id:
+        raise deny(admin, f"cannot_{action}_self",
+                   detail={"code": f"cannot_{action}_self"}, workspace_id=ws_id)
 
 
 def _invite_row(p) -> InviteRow:
@@ -297,12 +329,8 @@ def list_members(ws_ref: str, admin: AdminUserModel = Depends(get_admin)):
         a = AdminUsers.get_by_id(m.admin_id)
         if a is None:
             continue
-        members.append(MemberResponse(
-            admin_id=a.id, email=a.email, name=a.name, role=m.role, is_active=a.is_active,
-            last_login_at=a.last_login_at,
-            bots=[] if m.role == WS_ROLE_ADMIN else _member_bots(a.id, ws.id),
-            joined_at=m.created_at,
-        ))
+        members.append(_member_response(admin, a, m, ws.id))
+    members.sort(key=lambda r: r.role != "superadmin")  # stable: superadmin first
     invites = [_invite_row(p) for p in PendingAdmins.list_pending_for_workspace(ws.id)]
     return MembersResponse(members=members, invites=invites)
 
@@ -311,7 +339,8 @@ def list_members(ws_ref: str, admin: AdminUserModel = Depends(get_admin)):
 @audited_change
 def update_member(ws_ref: str, admin_id: str, payload: MemberPatch,
                   admin: AdminUserModel = Depends(get_admin)):
-    """Change a member's bot grants (Workspace Admin) or role (superadmin)."""
+    """Change a member's bot grants (Workspace Admin) or role (superadmin).
+    Not the superadmin's row, and not your own."""
     from services.auth.user_resolver import grant_bot_admin
 
     ws = _resolve(ws_ref)
@@ -320,6 +349,7 @@ def update_member(ws_ref: str, admin_id: str, payload: MemberPatch,
     target = AdminUsers.get_by_id(admin_id)
     if m is None or target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "member_not_found"})
+    _refuse_locked_target(admin, target, ws.id, "change")
     if payload.role is not None and payload.role != m.role:
         # Only the superadmin makes or unmakes Workspace Admins.
         if not admin.is_superadmin:
@@ -359,26 +389,24 @@ def update_member(ws_ref: str, admin_id: str, payload: MemberPatch,
           payload={"workspace_id": ws.id, "role": {"before": m.role, "after": new_role},
                    "bots": {"before": before_bots, "after": [b.slug for b in _member_bots(admin_id, ws.id)]}})
     m = Workspaces.get_membership(admin_id, ws.id)
-    return MemberResponse(
-        admin_id=target.id, email=target.email, name=target.name, role=m.role,
-        is_active=target.is_active, last_login_at=target.last_login_at,
-        bots=[] if m.role == WS_ROLE_ADMIN else _member_bots(target.id, ws.id),
-        joined_at=m.created_at,
-    )
+    return _member_response(admin, target, m, ws.id)
 
 
 @router.delete("/workspaces/{ws_ref}/members/{admin_id}", status_code=status.HTTP_204_NO_CONTENT)
 @audited_change
 def remove_member(ws_ref: str, admin_id: str, admin: AdminUserModel = Depends(get_admin)):
     """Remove someone from the workspace (and their bot grants in it). The
-    user account itself stays. A Workspace Admin can remove Bot Admins and
-    themselves; removing another Workspace Admin is for the superadmin."""
+    user account itself stays. A Workspace Admin can remove Bot Admins;
+    removing another Workspace Admin is for the superadmin. Nobody removes
+    the superadmin or themselves."""
     ws = _resolve(ws_ref)
     require_workspace_admin(admin, ws.id)
     m = Workspaces.get_membership(admin_id, ws.id)
-    if m is None:
+    target = AdminUsers.get_by_id(admin_id)
+    if m is None or target is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "member_not_found"})
-    if m.role == WS_ROLE_ADMIN and not admin.is_superadmin and admin_id != admin.id:
+    _refuse_locked_target(admin, target, ws.id, "remove")
+    if m.role == WS_ROLE_ADMIN and not admin.is_superadmin:
         raise deny(admin, "cannot_remove_workspace_admin",
                    detail={"code": "cannot_remove_workspace_admin"}, workspace_id=ws.id)
     Workspaces.remove_member(admin_id, ws.id)

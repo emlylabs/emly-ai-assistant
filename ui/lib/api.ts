@@ -43,7 +43,8 @@ export type AdminUser = {
 
 /** ``superadmin`` (sees everything) | ``admin`` (Workspace Admin) | ``member`` (Bot Admin). */
 export type WorkspaceRole = "superadmin" | "admin" | "member";
-export type WorkspaceMemberRole = "admin" | "member";
+/** ``superadmin`` is shown, never set: it comes from the app config. */
+export type WorkspaceMemberRole = "superadmin" | "admin" | "member";
 
 export type WorkspaceSummary = {
   id: string;
@@ -70,6 +71,10 @@ export type WorkspaceMember = {
   last_login_at: string | null;
   bots: WorkspaceMemberBot[];
   joined_at: string;
+  /** What the signed-in admin may do to this row (the server enforces the same). */
+  can_change_role: boolean;
+  can_edit_bots: boolean;
+  can_remove: boolean;
 };
 
 /** ``admin`` = Workspace Admin (superadmin only), ``bot_admin`` = Bot Admin. */
@@ -529,7 +534,8 @@ export type Role = "owner" | "admin" | "viewer";
 export type Membership = {
   admin_id: string;
   bot_id: string;
-  role: Role;
+  /** ``superadmin``: a grant the superadmin holds; read-only, they reach every bot anyway. */
+  role: Role | "superadmin";
   created_at: string;
   /** Workspace Admins: listed with role ``owner``; managed on the workspace members page. */
   inherited?: boolean;

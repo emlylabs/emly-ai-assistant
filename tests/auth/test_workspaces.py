@@ -586,3 +586,67 @@ def test_refresh_claims_admin_matches_me(world):
     assert {"workspaces", "can_create_bots", "memberships"} <= set(body)
     assert all(m["role"] != "owner" for m in body["memberships"])
     assert body["id"] == w.id
+
+
+# -------- the superadmin's row and your own are locked --------
+# A superadmin who created bots before workspaces holds a ``member`` row
+# (migration 016); the members page listed them as an editable Bot Admin.
+
+
+def _superadmin_with_member_row(w):
+    from services.auth.user_resolver import grant_bot_admin
+
+    grant_bot_admin(w["root"].id, w["a1"], "admin")
+
+
+def test_superadmin_is_listed_as_superadmin_and_locked(world):
+    w = world
+    _superadmin_with_member_row(w)
+    for viewer in ("root", "wa"):
+        members = w["as_"](w[viewer]).get(f"/api/admin/workspaces/{w['A'].id}/members").json()["members"]
+        row = members[0]
+        assert row["admin_id"] == w["root"].id and row["role"] == "superadmin"
+        assert row["bots"] == []
+        assert not (row["can_change_role"] or row["can_edit_bots"] or row["can_remove"])
+    url = f"/api/admin/workspaces/{w['A'].id}/members/{w['root'].id}"
+    for viewer in ("root", "wa"):
+        c = w["as_"](w[viewer])
+        r = c.patch(url, json={"role": "admin"})
+        assert r.status_code == 403
+        assert r.json()["detail"]["code"] == ("cannot_change_superadmin")
+        assert c.delete(url).json()["detail"]["code"] == "cannot_remove_superadmin"
+
+
+def test_nobody_changes_or_removes_themselves(world):
+    w = world
+    url = f"/api/admin/workspaces/{w['A'].id}/members/{w['wa'].id}"
+    c = w["as_"](w["wa"])
+    assert c.patch(url, json={"role": "member"}).json()["detail"]["code"] == "cannot_change_self"
+    assert c.delete(url).json()["detail"]["code"] == "cannot_remove_self"
+    me = next(m for m in c.get(f"/api/admin/workspaces/{w['A'].id}/members").json()["members"]
+              if m["admin_id"] == w["wa"].id)
+    assert not (me["can_change_role"] or me["can_remove"])
+
+
+def test_member_flags_follow_the_viewer(world):
+    w = world
+    rows = {m["admin_id"]: m for m in
+            w["as_"](w["wa"]).get(f"/api/admin/workspaces/{w['A'].id}/members").json()["members"]}
+    assert rows[w["ba"].id]["can_edit_bots"] and rows[w["ba"].id]["can_remove"]
+    assert not rows[w["ba"].id]["can_change_role"]          # roles are the superadmin's
+    assert not rows[w["mixed"].id]["can_remove"]            # another Workspace Admin
+    rows = {m["admin_id"]: m for m in
+            w["as_"](w["root"]).get(f"/api/admin/workspaces/{w['A'].id}/members").json()["members"]}
+    assert rows[w["mixed"].id]["can_change_role"] and rows[w["mixed"].id]["can_remove"]
+
+
+def test_bot_page_shows_superadmin_grant_read_only(world):
+    w = world
+    _superadmin_with_member_row(w)
+    rows = w["as_"](w["wa"]).get(f"/api/admin/bots/{w['a1'].slug}/admins").json()
+    row = next(r for r in rows if r["admin_id"] == w["root"].id)
+    assert row["role"] == "superadmin" and row["inherited"] is True
+    url = f"/api/admin/bots/{w['a1'].slug}/admins/{w['root'].id}"
+    c = w["as_"](w["wa"])
+    assert c.patch(url, json={"role": "viewer"}).json()["detail"]["code"] == "cannot_change_superadmin"
+    assert c.delete(url).json()["detail"]["code"] == "cannot_remove_superadmin"

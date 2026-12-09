@@ -7,7 +7,9 @@
  *  - Superadmin: invite Workspace Admins or Bot Admins, change roles,
  *    remove anyone.
  *  - Workspace Admin: invite Bot Admins, set a Bot Admin's bots, remove
- *    Bot Admins (and themselves).
+ *    Bot Admins.
+ *  - Nobody changes or removes the superadmin's row or their own. Each
+ *    row's ``can_*`` flags come from the server, which enforces the same.
  *  - Bot Admin: no access to this page.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -36,6 +38,12 @@ const RESULT_LABEL: Record<InviteResult["status"], string> = {
   resent: "Re-sent",
 };
 
+const ROLE_LABEL: Record<WorkspaceMember["role"], string> = {
+  superadmin: "Superadmin",
+  admin: "Workspace Admin",
+  member: "Bot Admin",
+};
+
 const ERROR_TEXT: Record<string, string> = {
   cannot_invite_role: "Only the superadmin can invite Workspace Admins.",
   not_workspace_admin: "You need to be a Workspace Admin of this workspace.",
@@ -44,6 +52,10 @@ const ERROR_TEXT: Record<string, string> = {
   too_many_emails: "Too many addresses at once; send at most 50.",
   cannot_change_role: "Only the superadmin can change roles.",
   cannot_remove_workspace_admin: "Only the superadmin can remove another Workspace Admin.",
+  cannot_change_superadmin: "The superadmin's access can't be changed.",
+  cannot_remove_superadmin: "The superadmin can't be removed.",
+  cannot_change_self: "You can't change your own role or bots.",
+  cannot_remove_self: "You can't remove yourself.",
   rate_limited: "Too many invitations; wait a while and try again.",
 };
 
@@ -95,7 +107,7 @@ export default function WorkspaceMembersPage() {
 
   async function onRemove(m: WorkspaceMember) {
     if (!wsId) return;
-    const what = m.role === "admin" ? "Workspace Admin" : "Bot Admin";
+    const what = ROLE_LABEL[m.role];
     if (!confirm(`Remove ${m.email} (${what}) from ${workspace?.name}? Their account stays; they lose access to this workspace.`)) return;
     try {
       await api.removeWorkspaceMember(wsId, m.admin_id);
@@ -193,7 +205,6 @@ export default function WorkspaceMembersPage() {
                   <tr><td colSpan={5} className="muted">No members yet. Invite someone to get started.</td></tr>
                 )}
                 {(members ?? []).map((m) => {
-                  const canRemove = isSuperadmin || m.role === "member" || m.admin_id === me?.id;
                   return (
                     <tr key={m.admin_id}>
                       <td>
@@ -202,7 +213,7 @@ export default function WorkspaceMembersPage() {
                         {!m.is_active && <span className="tag">deactivated</span>}
                       </td>
                       <td>
-                        {isSuperadmin ? (
+                        {m.can_change_role ? (
                           <select
                             value={m.role}
                             onChange={(e) => onRoleChange(m, e.target.value as "admin" | "member")}
@@ -211,10 +222,13 @@ export default function WorkspaceMembersPage() {
                             <option value="admin">Workspace Admin</option>
                             <option value="member">Bot Admin</option>
                           </select>
-                        ) : m.role === "admin" ? "Workspace Admin" : "Bot Admin"}
+                        ) : (
+                          <span className="tag">{ROLE_LABEL[m.role]}</span>
+                        )}
+                        {m.admin_id === me?.id && <span className="muted" style={{ fontSize: 12, marginLeft: 6 }}>(you)</span>}
                       </td>
                       <td style={{ fontSize: 13 }}>
-                        {m.role === "admin" ? (
+                        {m.role !== "member" ? (
                           <span className="muted">All bots</span>
                         ) : (
                           <>
@@ -223,7 +237,9 @@ export default function WorkspaceMembersPage() {
                                 {b.name}{b.role === "viewer" ? " (view)" : ""}
                               </span>
                             ))}
-                            <button className="ghost compact" onClick={() => setEditing(m)}>Edit</button>
+                            {m.can_edit_bots && (
+                              <button className="ghost compact" onClick={() => setEditing(m)}>Edit</button>
+                            )}
                           </>
                         )}
                       </td>
@@ -231,7 +247,7 @@ export default function WorkspaceMembersPage() {
                         {m.last_login_at ? relativeTime(m.last_login_at) : "Never"}
                       </td>
                       <td>
-                        {canRemove && (
+                        {m.can_remove && (
                           <button
                             className="ghost compact"
                             onClick={() => onRemove(m)}

@@ -18,7 +18,7 @@ import html
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -31,6 +31,7 @@ from config import (
     EMAIL_PORT,
     EMAIL_SERVER,
     EMAIL_USER,
+    INVITE_EMAIL_DELAY_SECONDS,
 )
 from services.email_service import EmailSender
 from services.scheduler import scheduler
@@ -114,9 +115,21 @@ def schedule_invite_email(
             pending_id,
         )
         return False
-    scheduler.add_job(_send_invite, args=[pending_id, inviter_id, space_name, role])
+    # Run a little later rather than "now", and still run if the job store
+    # was slow: APScheduler's default 1 s misfire grace silently dropped
+    # invites whose save took longer than that. ``_send_invite`` checks the
+    # invite is still open, so a late send is safe.
+    scheduler.add_job(
+        _send_invite,
+        args=[pending_id, inviter_id, space_name, role],
+        run_date=datetime.now(timezone.utc) + timedelta(seconds=INVITE_EMAIL_DELAY_SECONDS),
+        misfire_grace_time=INVITE_MISFIRE_GRACE_SECONDS,
+    )
     log.info("Queued invite email for pending=%s space=%s role=%s", pending_id, space_name, role)
     return True
+
+
+INVITE_MISFIRE_GRACE_SECONDS = 3600
 
 
 def _send_invite(pending_id: str, inviter_id: str, space_name: str, role: str) -> None:

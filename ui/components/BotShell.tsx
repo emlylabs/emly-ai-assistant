@@ -167,7 +167,7 @@ export default function BotShell({ children }: { children: ReactNode }) {
         const memberships = await api.listBotAdmins(slug);
         if (activeSlugRef.current !== slug) return;
         const mine = me ? memberships.find((m) => m.admin_id === me.id) : null;
-        setCurrentRole(mine?.role ?? null);
+        setCurrentRole(mine?.role === "superadmin" ? "owner" : mine?.role ?? null);
       } catch {
         if (activeSlugRef.current !== slug) return;
         // listBotAdmins requires membership; a 403 means viewer-or-less
