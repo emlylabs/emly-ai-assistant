@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Protocol
+from typing import Any, Optional, Protocol
 
 
 class AuthError(Exception):
@@ -98,8 +98,11 @@ class AuthProvider(Protocol):
         routes that run as a session ends (logout, refresh), never for
         granting access."""
 
-    def authorize_url(self, oauth_state: OAuthState, redirect_uri: str) -> str:
-        """Build the IdP authorize URL the browser should redirect to."""
+    def authorize_url(self, oauth_state: OAuthState, redirect_uri: str, *,
+                      state_override: Optional[str] = None,
+                      extra_params: Optional[dict] = None) -> str:
+        """Build the IdP authorize URL the browser should redirect to.
+        ``extra_params`` (e.g. ``login_hint``) never override core ones."""
 
     def exchange_code(
         self,

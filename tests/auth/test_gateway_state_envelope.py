@@ -181,7 +181,7 @@ def _capture_provider(captured: list) -> "object":
     """
 
     class _P:
-        def authorize_url(self, oauth_state, redirect_uri, *, state_override=None):
+        def authorize_url(self, oauth_state, redirect_uri, *, state_override=None, extra_params=None):
             captured.append(
                 {
                     "inner_state": oauth_state.state,

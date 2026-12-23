@@ -286,7 +286,7 @@ async def _refresh_response(
         # surfaces we control — a refresh-claims call should never
         # 401 the user out of the session just because the local
         # resolver is mid-migration.
-        from models.admin_bot_memberships import AdminBotMemberships
+        from routes.auth import me_payload
         from services.auth.user_resolver import (
             AdminNotProvisioned,
             EmailLinkedToOtherProvider,
@@ -296,21 +296,9 @@ async def _refresh_response(
         try:
             principal = provider.verify_token(id_token)
             admin = resolve_or_create_admin(principal, record_login=False)  # a refresh, not a sign-in
-            memberships = AdminBotMemberships.list_for_admin(admin.id)
-            payload["admin"] = {
-                "id": admin.id,
-                "email": admin.email,
-                "name": admin.name,
-                "is_active": admin.is_active,
-                "is_superadmin": admin.is_superadmin,
-                "issuer": admin.issuer,
-                "subject": admin.subject,
-                "email_verified": admin.email_verified,
-                "last_login_at": admin.last_login_at.isoformat() if admin.last_login_at else None,
-                "memberships": [
-                    {"bot_id": m.bot_id, "role": m.role} for m in memberships
-                ],
-            }
+            # Same shape as /auth/me (owner roles mapped, workspaces,
+            # can_create_bots), so the UI can swap one for the other.
+            payload["admin"] = me_payload(admin)
         except (AdminNotProvisioned, EmailLinkedToOtherProvider, EmailNotVerified):
             # The refresh minted a valid token, but the local
             # resolver can't activate / link this user right now.

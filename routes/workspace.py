@@ -23,14 +23,22 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
-from models.admin_bot_memberships import AdminBotMemberships
 from models.admin_users import AdminUserModel
 from models.bots import Bots
 from models.workspace_bot_templates import WorkspaceBotTemplates
 from models.workspace_settings import WorkspaceSettingsStore
 from services.audit import audit, audited_change
 from services.auth.dependencies import get_admin
-from services.authz import require_bot_creator, require_owner, require_superadmin, require_writer
+from models.workspaces import DEFAULT_WORKSPACE_ID, Workspaces
+from services.authz import (
+    can_create_bots,
+    is_workspace_admin,
+    require_bot_creator,
+    require_owner,
+    require_superadmin,
+    require_writer,
+    visible_bot_ids,
+)
 from services.config_gate import check_new_config
 
 log = logging.getLogger(__name__)
@@ -177,6 +185,8 @@ class WorkspaceTemplateResponse(BaseModel):
     name: str
     description: Optional[str] = None
     created_by_admin_id: Optional[str] = None
+    # null = global template (superadmin-managed), usable in every workspace
+    workspace_id: Optional[str] = None
     created_at: str
     updated_at: str
 
@@ -193,17 +203,39 @@ class CreateWorkspaceTemplateRequest(BaseModel):
     # template" button inside the config editor).
     source_bot_slug: Optional[str] = None
     config_json: Optional[Dict[str, Any]] = None
+    # Workspace id or slug. Omitted → the source bot's workspace, else Default.
+    # ``global=true`` (superadmin only) makes it usable in every workspace.
+    workspace_id: Optional[str] = None
+    is_global: bool = Field(default=False, alias="global")
+
+
+def _can_use_template(admin: AdminUserModel, workspace_id: Optional[str]) -> bool:
+    """Templates are full bot configs (S14): readable by whoever may
+    create bots where the template applies."""
+    if workspace_id is None:
+        return can_create_bots(admin)
+    return can_create_bots(admin, workspace_id)
 
 
 @router.get("/workspace/templates", response_model=List[WorkspaceTemplateResponse])
-def list_workspace_templates(_admin: AdminUserModel = Depends(get_admin)):
-    rows = WorkspaceBotTemplates.list()
+def list_workspace_templates(admin: AdminUserModel = Depends(get_admin), workspace_id: Optional[str] = None):
+    """Templates for one workspace (its own + global), or every template
+    the admin can use when ``workspace_id`` is omitted."""
+    if workspace_id:
+        ws = Workspaces.resolve(workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "workspace_not_found"})
+        rows = WorkspaceBotTemplates.list_for_workspace(ws.id)
+    else:
+        rows = WorkspaceBotTemplates.list()
+    rows = [r for r in rows if _can_use_template(admin, r.workspace_id)]
     return [
         WorkspaceTemplateResponse(
             id=r.id,
             name=r.name,
             description=r.description,
             created_by_admin_id=r.created_by_admin_id,
+            workspace_id=r.workspace_id,
             created_at=r.created_at.isoformat(),
             updated_at=r.updated_at.isoformat(),
         )
@@ -220,16 +252,17 @@ MAX_TEMPLATE_CONFIG_BYTES = 256 * 1024
 
 @router.get("/workspace/templates/{template_id}", response_model=WorkspaceTemplateDetail)
 def get_workspace_template(template_id: str, admin: AdminUserModel = Depends(get_admin)):
-    require_bot_creator(admin)
     row = WorkspaceBotTemplates.get_by_id(template_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+    require_bot_creator(admin, row.workspace_id)
     return WorkspaceTemplateDetail(
         id=row.id,
         name=row.name,
         description=row.description,
         config_json=row.config_json,
         created_by_admin_id=row.created_by_admin_id,
+        workspace_id=row.workspace_id,
         created_at=row.created_at.isoformat(),
         updated_at=row.updated_at.isoformat(),
     )
@@ -248,17 +281,32 @@ def create_workspace_template(
     """Either snapshot from a source bot (caller must be a writer on it) or
     accept an explicit ``config_json``. Both paths land in the same
     table; the source bot is just a convenience. Only bot creators may
-    add templates (S14)."""
-    require_bot_creator(admin)
-    if len(WorkspaceBotTemplates.list()) >= MAX_WORKSPACE_TEMPLATES:
+    add templates (S14), in the workspaces where they may."""
+    source_bot = None
+    if payload.source_bot_slug:
+        source_bot = Bots.get_by_slug(payload.source_bot_slug)
+        if source_bot is None or source_bot.is_deleted:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source bot not found")
+    target_ws_id: Optional[str]
+    if payload.is_global:
+        require_superadmin(admin)
+        target_ws_id = None
+    else:
+        ref = payload.workspace_id or (source_bot.workspace_id if source_bot else None) or DEFAULT_WORKSPACE_ID
+        ws = Workspaces.resolve(ref)
+        if ws is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "workspace_not_found"})
+        target_ws_id = ws.id
+        require_bot_creator(admin, target_ws_id)
+    # Per workspace (global templates have their own allowance), so one
+    # workspace can't use up everyone's.
+    if WorkspaceBotTemplates.count_in(target_ws_id) >= MAX_WORKSPACE_TEMPLATES:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
                             detail={"code": "template_limit", "limit": MAX_WORKSPACE_TEMPLATES})
     config = payload.config_json
     copied_from = None
-    if payload.source_bot_slug:
-        bot = Bots.get_by_slug(payload.source_bot_slug)
-        if bot is None or bot.is_deleted:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Source bot not found")
+    if source_bot is not None:
+        bot = source_bot
         require_writer(admin, bot.id)
         # Snapshot the source's config, minus the legacy ``agent_config``
         # block: ``BotConfig`` forbids it, so a bot created from a template
@@ -284,6 +332,7 @@ def create_workspace_template(
         description=payload.description,
         config_json=config,
         created_by_admin_id=admin.id,
+        workspace_id=target_ws_id,
     )
     log.info("workspace.template.created by=%s template=%s name=%r", admin.id, template_id, payload.name)
     audit(
@@ -291,7 +340,8 @@ def create_workspace_template(
         admin_id=admin.id,
         target_type="workspace_template",
         target_id=template_id,
-        payload={"name": payload.name, "source_bot_slug": payload.source_bot_slug},
+        payload={"name": payload.name, "source_bot_slug": payload.source_bot_slug,
+                 "workspace_id": target_ws_id},
     )
     return WorkspaceTemplateDetail(
         id=row.id,
@@ -299,6 +349,7 @@ def create_workspace_template(
         description=row.description,
         config_json=row.config_json,
         created_by_admin_id=row.created_by_admin_id,
+        workspace_id=row.workspace_id,
         created_at=row.created_at.isoformat(),
         updated_at=row.updated_at.isoformat(),
     )
@@ -310,7 +361,14 @@ def delete_workspace_template(
     template_id: str,
     admin: AdminUserModel = Depends(get_admin),
 ):
-    require_superadmin(admin)
+    row = WorkspaceBotTemplates.get_by_id(template_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+    # Global templates: superadmin. Workspace templates: its Workspace Admins.
+    if row.workspace_id is None:
+        require_superadmin(admin)
+    elif not is_workspace_admin(admin, row.workspace_id):
+        require_superadmin(admin)  # raises the audited 403
     if not WorkspaceBotTemplates.delete(template_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
     log.info("workspace.template.deleted by=%s template=%s", admin.id, template_id)
@@ -498,6 +556,7 @@ class WorkspaceCrawlJobsResponse(BaseModel):
 def list_workspace_crawl_jobs(
     limit: int = 50,
     offset: int = 0,
+    workspace_id: Optional[str] = None,
     admin: AdminUserModel = Depends(get_admin),
 ):
     """Every recent crawl across every bot the caller can read.
@@ -512,15 +571,17 @@ def list_workspace_crawl_jobs(
     limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset))
 
-    if admin.is_superadmin:
-        bots = [b for b in Bots.list_active() if not b.is_deleted]
-    else:
-        memberships = AdminBotMemberships.list_for_admin(admin.id)
-        bots = [
-            b
-            for b in (Bots.get_by_id(m.bot_id) for m in memberships)
-            if b is not None and not b.is_deleted
-        ]
+    ws_id = None
+    if workspace_id:
+        ws = Workspaces.resolve(workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail={"code": "workspace_not_found"})
+        ws_id = ws.id
+    bots = [
+        b
+        for b in (Bots.get_by_id(bid) for bid in sorted(visible_bot_ids(admin, ws_id)))
+        if b is not None and not b.is_deleted
+    ]
     bot_ids = [b.id for b in bots]
     by_id = {b.id: b for b in bots}
 

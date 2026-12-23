@@ -92,7 +92,8 @@ def test_revoke_invite_does_not_log_token(invite_app, space_invite, caplog):
     set_admin(space_invite["inviter"])
     token = space_invite["row"].token
     with caplog.at_level(logging.DEBUG):
-        r = client.delete(f"/api/admin/admins/invites/{token}")
+        # Senders revoke by id; they never see the token.
+        r = client.delete(f"/api/admin/admins/invites/{space_invite['row'].id}")
     assert r.status_code == 204, r.text
     assert "invite.revoke" in _app_log_text(caplog)
     assert token not in _app_log_text(caplog)

@@ -98,8 +98,12 @@ class LocalCredentialsTable:
         password_hash: str,
         *,
         must_change: bool = False,
+        password_set_at: Optional[datetime] = None,
     ) -> LocalCredentialModel:
-        now = _now()
+        """Set the password. ``password_set_at`` defaults to now; pass the
+        old value when only moving a credential (it ends sessions started
+        before it, see ``routes.auth_issuer.token``)."""
+        now = _as_naive_utc(password_set_at) or _now()
         existing = self.get(admin_id)
         if existing is None:
             LocalCredential.create(

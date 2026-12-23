@@ -88,23 +88,25 @@ def test_refused_login_logs_no_email(isolated_db, unmasked):
 def test_invite_routes_log_no_email(isolated_db, unmasked, monkeypatch):
     from models.admin_users import AdminUsers
     from models.bots import Bots
-    from routes import admin_admins
+    from routes import admin_admins, workspaces
+    from services import workspace_invites
     from services.auth.dependencies import get_admin
 
-    monkeypatch.setattr(admin_admins, "_try_send_invite_email", lambda **kw: None)
+    monkeypatch.setattr(workspace_invites, "send_invite_email", lambda *a, **kw: False)
     owner = AdminUsers.insert(id=f"adm-{uuid.uuid4().hex[:6]}", email="owner@corp.example",
                               is_active=True, is_superadmin=True)
     bot = Bots.insert(id=f"bot-{uuid.uuid4().hex[:8]}", slug=f"g-{uuid.uuid4().hex[:6]}", name="G")
     app = FastAPI()
     app.include_router(admin_admins.router, prefix="/api/admin")
+    app.include_router(workspaces.router, prefix="/api/admin")
     app.dependency_overrides[get_admin] = lambda: owner
     client = TestClient(app)
 
     r = client.post("/api/admin/admins/invites", json={"email": "invitee@corp.example",
                                                        "bot_slug": bot.slug, "role": "viewer"})
     assert r.status_code in (200, 201), r.text
-    r = client.post("/api/admin/admins/pending", json={"email": "second@corp.example",
-                                                        "bot_assignments": []})
+    r = client.post(f"/api/admin/workspaces/{bot.workspace_id}/invites",
+                    json={"emails": ["second@corp.example"], "role": "admin"})
     assert r.status_code in (200, 201), r.text
     assert client.delete("/api/admin/admins/pending/second@corp.example").status_code == 204
 
@@ -112,7 +114,7 @@ def test_invite_routes_log_no_email(isolated_db, unmasked, monkeypatch):
     # the address in it (the revoke route takes it in the path). In
     # production that is uvicorn's access log, which the global mask covers.
     app_lines = "\n".join(r.getMessage() for r in unmasked.records if not r.name.startswith("httpx"))
-    assert "invite.space.created" in app_lines and "admin.pending.revoked" in app_lines
+    assert "invite.created" in app_lines and "admin.pending.revoked" in app_lines
     for address in ("invitee@corp.example", "second@corp.example", "owner@corp.example"):
         assert address not in app_lines
 

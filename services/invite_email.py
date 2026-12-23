@@ -18,7 +18,7 @@ import html
 import logging
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -31,6 +31,7 @@ from config import (
     EMAIL_PORT,
     EMAIL_SERVER,
     EMAIL_USER,
+    INVITE_EMAIL_DELAY_SECONDS,
 )
 from services.email_service import EmailSender
 from services.scheduler import scheduler
@@ -114,9 +115,21 @@ def schedule_invite_email(
             pending_id,
         )
         return False
-    scheduler.add_job(_send_invite, args=[pending_id, inviter_id, space_name, role])
+    # Run a little later rather than "now", and still run if the job store
+    # was slow: APScheduler's default 1 s misfire grace silently dropped
+    # invites whose save took longer than that. ``_send_invite`` checks the
+    # invite is still open, so a late send is safe.
+    scheduler.add_job(
+        _send_invite,
+        args=[pending_id, inviter_id, space_name, role],
+        run_date=datetime.now(timezone.utc) + timedelta(seconds=INVITE_EMAIL_DELAY_SECONDS),
+        misfire_grace_time=INVITE_MISFIRE_GRACE_SECONDS,
+    )
     log.info("Queued invite email for pending=%s space=%s role=%s", pending_id, space_name, role)
     return True
+
+
+INVITE_MISFIRE_GRACE_SECONDS = 3600
 
 
 def _send_invite(pending_id: str, inviter_id: str, space_name: str, role: str) -> None:
@@ -191,7 +204,8 @@ def _send_invite_email(payload: dict, ref: Optional[str] = None) -> None:
 
 
 def sweep_expired_invites() -> int:
-    """Scheduler job: mark pending invites past ``expires_at`` as expired.
+    """Scheduler job: mark pending invites past ``expires_at`` as expired,
+    then remove signup passwords no open invitation can use any more.
     Module-level so APScheduler can store it by import path."""
     from models.pending_admins import PendingAdmins
 
@@ -202,4 +216,12 @@ def sweep_expired_invites() -> int:
         return 0
     if n:
         log.info("Marked %d invite(s) expired by sweep", n)
+    try:
+        from services.auth.email_codes import sweep_orphan_signup_credentials
+
+        removed = sweep_orphan_signup_credentials()
+        if removed:
+            log.info("Removed %d unused signup password(s)", removed)
+    except Exception:
+        log.exception("signup password cleanup failed")
     return n

@@ -82,7 +82,7 @@ export default function MyInvitesPage() {
             <table>
               <thead>
                 <tr>
-                  <th>Space</th>
+                  <th>Workspace</th>
                   <th>Role</th>
                   <th>Invited by</th>
                   <th>Sent</th>
@@ -92,16 +92,18 @@ export default function MyInvitesPage() {
               <tbody>
                 {invites.map((inv) => (
                   <tr key={inv.token}>
-                    <td data-label="Space">
-                      <strong>{inv.bot_name ?? "—"}</strong>
-                      {inv.is_superadmin && (
-                        <span className="tag" style={{ marginLeft: 6 }}>
-                          superadmin
-                        </span>
+                    <td data-label="Workspace">
+                      <strong>{inv.workspace_name ?? inv.bot_name ?? "—"}</strong>
+                      {inv.invite_type !== "workspace_admin" && inv.bots?.length > 0 && (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          {inv.bots.map((b) => b.name).join(", ")}
+                        </div>
                       )}
                     </td>
                     <td data-label="Role">
-                      <span className="tag">{inv.role}</span>
+                      <span className="tag">
+                        {inv.invite_type === "workspace_admin" ? "Workspace Admin" : "Bot Admin"}
+                      </span>
                     </td>
                     <td data-label="Invited by" className="muted">
                       {inv.inviter_name || inv.inviter_email || "—"}

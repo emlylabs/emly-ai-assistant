@@ -7,6 +7,7 @@ import AdminShell from "@/components/AdminShell";
 import StatusPill from "@/components/StatusPill";
 import { WorkspaceCrawlJobRow, api } from "@/lib/api";
 import { relativeTime } from "@/lib/aggregations";
+import { useWorkspace } from "@/lib/workspace";
 
 /**
  * Workspace-wide crawl monitor — every crawl across every bot the caller
@@ -30,6 +31,8 @@ export default function WorkspaceCrawlsPage() {
 }
 
 function Body() {
+  const { workspace } = useWorkspace();
+  const workspaceId = workspace?.id ?? null;
   const [items, setItems] = useState<WorkspaceCrawlJobRow[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -38,12 +41,14 @@ function Body() {
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    if (!workspaceId) return;
     setRefreshing(true);
     setError(null);
     try {
       const res = await api.listWorkspaceCrawlJobs({
         limit: PAGE_SIZE,
         offset,
+        workspaceId,
       });
       setItems(res.items);
       setTotal(res.total);
@@ -53,7 +58,7 @@ function Body() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [offset]);
+  }, [offset, workspaceId]);
 
   useEffect(() => {
     refresh();

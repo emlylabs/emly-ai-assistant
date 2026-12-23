@@ -53,17 +53,23 @@ def isolated_db():
     # Wipe tables so each test starts clean. Can't use a transaction-rollback
     # fixture because some helpers (touch_login, link_to_idp) would happen
     # inside the rolled-back txn; simpler to delete + restart.
-    for model in (AdminAuditLog, LocalCredential, AdminBotMembership, PendingAdmin, AdminUser):
+    from models.workspaces import DEFAULT_WORKSPACE_ID, Workspace, WorkspaceMembership
+
+    def _wipe():
+        for model in (AdminAuditLog, LocalCredential, AdminBotMembership, WorkspaceMembership,
+                      PendingAdmin, AdminUser):
+            try:
+                model.delete().execute()
+            except Exception:  # table may not exist yet on first run
+                pass
         try:
-            model.delete().execute()
-        except Exception:  # table may not exist yet on first run
-            pass
-    yield DB
-    for model in (AdminAuditLog, LocalCredential, AdminBotMembership, PendingAdmin, AdminUser):
-        try:
-            model.delete().execute()
+            Workspace.delete().where(Workspace.id != DEFAULT_WORKSPACE_ID).execute()
         except Exception:
             pass
+
+    _wipe()
+    yield DB
+    _wipe()
 
 
 @pytest.fixture(autouse=True)

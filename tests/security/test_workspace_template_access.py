@@ -23,9 +23,8 @@ def make_client(isolated_db, monkeypatch):
     from routes import workspace
     from services.auth.dependencies import get_admin
 
-    monkeypatch.delenv("BOT_CREATION", raising=False)  # default: writers
 
-    def _make(*, superadmin=False, role=None):
+    def _make(*, superadmin=False, role=None, workspace_admin=False):
         from models.admin_bot_memberships import AdminBotMemberships
         from models.bots import Bots
 
@@ -34,6 +33,10 @@ def make_client(isolated_db, monkeypatch):
         if role:
             bot = Bots.insert(id=f"bot-{uuid.uuid4().hex[:8]}", slug=f"t-{uuid.uuid4().hex[:6]}", name="T")
             AdminBotMemberships.grant(f"mbr-{uuid.uuid4()}", admin.id, bot.id, role)
+        if workspace_admin:
+            from models.workspaces import DEFAULT_WORKSPACE_ID, WS_ROLE_ADMIN, Workspaces
+
+            Workspaces.add_member(admin.id, DEFAULT_WORKSPACE_ID, WS_ROLE_ADMIN)
         app = FastAPI()
         app.include_router(workspace.router, prefix="/api/admin")
         app.dependency_overrides[get_admin] = lambda: admin
@@ -42,7 +45,7 @@ def make_client(isolated_db, monkeypatch):
     return _make
 
 
-@pytest.mark.parametrize("role", [None, "viewer"])
+@pytest.mark.parametrize("role", [None, "viewer", "admin"])
 def test_non_creators_cannot_read_or_add(make_client, role):
     tid = _template({})
     client = make_client(role=role)
@@ -51,7 +54,7 @@ def test_non_creators_cannot_read_or_add(make_client, role):
     assert r.status_code == 403
 
 
-@pytest.mark.parametrize("kw", [{"role": "admin"}, {"superadmin": True}])
+@pytest.mark.parametrize("kw", [{"workspace_admin": True}, {"superadmin": True}])
 def test_creators_can_read_and_add(make_client, kw):
     tid = _template({})
     client = make_client(**kw)

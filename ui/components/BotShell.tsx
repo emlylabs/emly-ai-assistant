@@ -157,11 +157,17 @@ export default function BotShell({ children }: { children: ReactNode }) {
       setError(null);
       // Resolve the active admin's role on this bot. The list endpoint
       // is the source of truth (JWT bot_ids claim is stale on grants).
+      // Workspace Admins appear there as inherited ``owner`` rows; the
+      // superadmin has no row at all but owner-level power everywhere.
+      if (me?.is_superadmin) {
+        setCurrentRole("owner");
+        return;
+      }
       try {
         const memberships = await api.listBotAdmins(slug);
         if (activeSlugRef.current !== slug) return;
         const mine = me ? memberships.find((m) => m.admin_id === me.id) : null;
-        setCurrentRole(mine?.role ?? null);
+        setCurrentRole(mine?.role === "superadmin" ? "owner" : mine?.role ?? null);
       } catch {
         if (activeSlugRef.current !== slug) return;
         // listBotAdmins requires membership; a 403 means viewer-or-less

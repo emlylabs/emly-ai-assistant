@@ -147,10 +147,26 @@ def test_require_writer_superadmin_bypass(grant_membership):
 # -------- require_owner --------
 
 
-def test_require_owner_passes_for_owner(grant_membership):
+def test_require_owner_passes_for_workspace_admin(grant_membership):
+    """Owner level belongs to Workspace Admins of the bot's workspace."""
+    from models.bots import Bots
+    from models.workspaces import WS_ROLE_ADMIN, Workspaces
     from services.authz import require_owner
-    bot_id = grant_membership("adm-1", "owner")
+    bot_id = grant_membership("adm-1", "viewer")
+    Workspaces.add_member("adm-1", Bots.get_by_id(bot_id).workspace_id, WS_ROLE_ADMIN)
     assert require_owner(_admin(id="adm-1"), bot_id).role == "owner"
+
+
+def test_legacy_owner_row_is_only_bot_admin(grant_membership):
+    """A pre-workspace ``owner`` bot row counts as ``admin``: it can
+    configure the bot but not reach owner level."""
+    from services.authz import has_role_at_least, require_owner, require_writer
+    bot_id = grant_membership("adm-1", "owner")
+    require_writer(_admin(id="adm-1"), bot_id)
+    assert has_role_at_least(_admin(id="adm-1"), bot_id, "owner") is False
+    with pytest.raises(HTTPException) as exc:
+        require_owner(_admin(id="adm-1"), bot_id)
+    assert exc.value.detail["code"] == "not_owner"
 
 
 def test_require_owner_raises_for_admin(grant_membership):

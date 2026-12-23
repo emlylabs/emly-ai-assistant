@@ -42,6 +42,7 @@ _LIMITS = {
     "auth_login": os.environ.get("AUTH_RATE_LOGIN", "10/minute"),
     "auth_callback": os.environ.get("AUTH_RATE_CALLBACK", "20/minute"),
     "local_authorize": os.environ.get("AUTH_RATE_LOCAL_AUTHORIZE", "5/minute"),
+    "local_signup": os.environ.get("AUTH_RATE_LOCAL_SIGNUP", "5/minute"),
     "local_token": os.environ.get("AUTH_RATE_LOCAL_TOKEN", "10/minute"),
     "widget_init": os.environ.get("AUTH_RATE_WIDGET_INIT", "30/minute"),
     "widget_chat": os.environ.get("AUTH_RATE_WIDGET_CHAT", "20/minute"),

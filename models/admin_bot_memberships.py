@@ -20,7 +20,11 @@ from models.bots import Bot
 log = logging.getLogger(__name__)
 
 
+# ``owner`` is retired (016_workspaces): Workspace Admins hold that power
+# now. It stays readable so an old row never breaks a lookup, but
+# ``services/authz`` treats it as ``admin`` and it cannot be granted.
 ROLES = ("owner", "admin", "viewer")
+GRANTABLE_ROLES = ("admin", "viewer")
 
 
 class AdminBotMembership(Model):

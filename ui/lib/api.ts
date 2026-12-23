@@ -34,9 +34,85 @@ export type AdminUser = {
   subject: string | null;
   email_verified: boolean;
   last_login_at: string | null;
-  memberships: { bot_id: string; role: "owner" | "admin" | "viewer" }[];
-  /** Whether BOT_CREATION lets this admin create bots. Absent on old servers. */
+  memberships: { bot_id: string; role: "owner" | "admin" | "viewer"; workspace_id?: string | null }[];
+  /** Superadmin, or Workspace Admin somewhere. Per workspace, see ``workspaces[].role``. */
   can_create_bots?: boolean;
+  /** Workspaces this admin can open, with their role in each. */
+  workspaces?: WorkspaceSummary[];
+};
+
+/** ``superadmin`` (sees everything) | ``admin`` (Workspace Admin) | ``member`` (Bot Admin). */
+export type WorkspaceRole = "superadmin" | "admin" | "member";
+/** ``superadmin`` is shown, never set: it comes from the app config. */
+export type WorkspaceMemberRole = "superadmin" | "admin" | "member";
+
+export type WorkspaceSummary = {
+  id: string;
+  slug: string;
+  name: string;
+  role: WorkspaceRole | null;
+  bot_count: number;
+};
+
+export type Workspace = WorkspaceSummary & {
+  member_count: number | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type WorkspaceMemberBot = { slug: string; name: string; role: "admin" | "viewer" };
+
+export type WorkspaceMember = {
+  admin_id: string;
+  email: string;
+  name: string | null;
+  role: WorkspaceMemberRole;
+  is_active: boolean;
+  last_login_at: string | null;
+  bots: WorkspaceMemberBot[];
+  joined_at: string;
+  /** What the signed-in admin may do to this row (the server enforces the same). */
+  can_change_role: boolean;
+  can_edit_bots: boolean;
+  can_remove: boolean;
+};
+
+/** ``admin`` = Workspace Admin (superadmin only), ``bot_admin`` = Bot Admin. */
+export type InviteRole = "admin" | "bot_admin";
+
+/** An invitation as its senders see it. The link's token only ever goes
+ * to the invitee by email, so senders revoke and resend by ``id``. */
+export type WorkspaceInvite = {
+  id: string;
+  email: string;
+  role: InviteRole;
+  bots: WorkspaceMemberBot[];
+  invited_by_email: string | null;
+  created_at: string;
+  expires_at: string | null;
+};
+
+export type InviteResult = {
+  email: string;
+  status: "invited" | "updated" | "already_member" | "already_invited" | "is_superadmin" | "invalid" | "resent";
+  email_queued: boolean;
+};
+
+/** Pending invitation that grants a bot, for that bot's Members page. */
+export type OutgoingInvite = {
+  id: string;
+  email: string;
+  role: string;
+  invite_type: "workspace_admin" | "bot_admin" | null;
+  workspace_id: string | null;
+  bots: WorkspaceMemberBot[];
+  created_at: string;
+  expires_at: string | null;
+};
+
+/** Row of the superadmin's Users list: account plus its workspace roles. */
+export type AdminListItem = Omit<AdminUser, "workspaces"> & {
+  workspaces: { workspace_id: string; workspace_name: string; role: WorkspaceMemberRole }[];
 };
 
 export type PendingAdmin = {
@@ -54,32 +130,25 @@ export type PendingAdmin = {
   // ``kind: 'superadmin_legacy'`` and ``token: null``.
   token?: string | null;
   status?: "pending" | "accepted" | "rejected" | "expired" | "revoked";
-  kind?: "space_invite" | "superadmin_legacy";
+  kind?: "space_invite" | "superadmin_legacy" | "workspace_invite";
   target_bot_id?: string | null;
+  target_workspace_id?: string | null;
+  workspace_role?: WorkspaceMemberRole | null;
   responded_at?: string | null;
   responded_by?: string | null;
-};
-
-export type MyInvite = {
-  token: string;
-  status: "pending" | "accepted" | "rejected" | "expired" | "revoked";
-  email: string;
-  role: string;
-  bot_slug: string | null;
-  bot_name: string | null;
-  is_superadmin: boolean;
-  inviter_email: string | null;
-  inviter_name: string | null;
-  created_at: string;
-  expires_at: string | null;
 };
 
 export type InviteByToken = {
   token: string;
   status: "pending" | "accepted" | "rejected" | "expired" | "revoked";
-  kind: "space_invite" | "superadmin_legacy";
+  kind: "space_invite" | "superadmin_legacy" | "workspace_invite";
   email: string;
   role: string;
+  /** ``workspace_admin`` | ``bot_admin``; null for legacy rows. */
+  invite_type: "workspace_admin" | "bot_admin" | null;
+  workspace_slug: string | null;
+  workspace_name: string | null;
+  bots: WorkspaceMemberBot[];
   bot_slug: string | null;
   bot_name: string | null;
   is_superadmin: boolean;
@@ -89,10 +158,12 @@ export type InviteByToken = {
   expires_at: string | null;
 };
 
+export type MyInvite = InviteByToken;
+
 export type SpaceInviteCreated = PendingAdmin & {
-  invite_url: string | null;
   bot_slug: string | null;
   bot_name: string | null;
+  email_queued: boolean;
 };
 
 export type Message = {
@@ -352,6 +423,7 @@ export type Bot = {
   /** ``true`` once the default space has been renamed; further renames are
    * locked server-side. */
   default_renamed?: boolean;
+  workspace_id?: string | null;
   created_at: string;
   updated_at: string;
   /** Set when the bot is in the soft-delete grace window; null otherwise. */
@@ -462,9 +534,18 @@ export type Role = "owner" | "admin" | "viewer";
 export type Membership = {
   admin_id: string;
   bot_id: string;
-  role: Role;
+  /** ``superadmin``: a grant the superadmin holds; read-only, they reach every bot anyway. */
+  role: Role | "superadmin";
   created_at: string;
+  /** Workspace Admins: listed with role ``owner``; managed on the workspace members page. */
+  inherited?: boolean;
+  email?: string | null;
+  name?: string | null;
 };
+
+/** Roles that can be granted on a single bot. ``owner`` is retired: owner-level
+ * power belongs to Workspace Admins. */
+export type GrantableRole = "admin" | "viewer";
 
 export type ChannelType = "slack" | "telegram" | "whatsapp_cloud" | "google_chat" | "teams" | "web_widget";
 /** Channel of a stored conversation: an install type, or "unknown" once that install is deleted. */
@@ -1125,6 +1206,8 @@ export type WorkspaceTemplate = {
   name: string;
   description: string | null;
   created_by_admin_id: string | null;
+  /** null = global template, usable in every workspace. */
+  workspace_id?: string | null;
   created_at: string;
   updated_at: string;
 };
@@ -1235,22 +1318,71 @@ export const api = {
 
   // Admin user management (superadmin)
   listAdmins: () =>
-    request<{ admins: AdminUser[]; pending: PendingAdmin[] }>("GET", "/admins"),
-  updateAdmin: (id: string, payload: { is_active?: boolean; is_superadmin?: boolean }) =>
+    request<{
+      admins: AdminListItem[];
+      pending: PendingAdmin[];
+    }>("GET", "/admins"),
+  /** The superadmin flag can't be changed: it comes from bootstrap config. */
+  updateAdmin: (id: string, payload: { is_active?: boolean }) =>
     request<AdminUser>("PATCH", `/admins/${encodeURIComponent(id)}`, payload),
   deleteAdmin: (id: string) =>
     request<void>("DELETE", `/admins/${encodeURIComponent(id)}`),
   listPendingAdmins: () => request<PendingAdmin[]>("GET", "/admins/pending"),
-  createPendingAdmin: (payload: {
-    email: string;
-    is_superadmin?: boolean;
-    bot_assignments?: { bot_id: string; role: string }[];
-  }) => request<PendingAdmin>("POST", "/admins/pending", payload),
   revokePendingAdmin: (email: string) =>
     request<void>("DELETE", `/admins/pending/${encodeURIComponent(email)}`),
 
-  // Space invites (new in 008). Owner-scoped invite creation; tokenised
-  // accept/reject UX; per-space pending-invite list.
+  // Workspaces (superadmin creates/deletes; Workspace Admins manage members).
+  listWorkspaces: () => request<Workspace[]>("GET", "/workspaces"),
+  getWorkspace: (ref: string) =>
+    request<Workspace>("GET", `/workspaces/${encodeURIComponent(ref)}`),
+  createWorkspace: (payload: { name: string; slug: string }) =>
+    request<Workspace>("POST", "/workspaces", payload),
+  renameWorkspace: (ref: string, name: string) =>
+    request<Workspace>("PATCH", `/workspaces/${encodeURIComponent(ref)}`, { name }),
+  deleteWorkspace: (ref: string) =>
+    request<void>("DELETE", `/workspaces/${encodeURIComponent(ref)}`),
+  listWorkspaceMembers: (ref: string) =>
+    request<{ members: WorkspaceMember[]; invites: WorkspaceInvite[] }>(
+      "GET",
+      `/workspaces/${encodeURIComponent(ref)}/members`,
+    ),
+  updateWorkspaceMember: (
+    ref: string,
+    adminId: string,
+    payload: { role?: WorkspaceMemberRole; bots?: { bot: string; role?: GrantableRole }[] },
+  ) =>
+    request<WorkspaceMember>(
+      "PATCH",
+      `/workspaces/${encodeURIComponent(ref)}/members/${encodeURIComponent(adminId)}`,
+      payload,
+    ),
+  removeWorkspaceMember: (ref: string, adminId: string) =>
+    request<void>(
+      "DELETE",
+      `/workspaces/${encodeURIComponent(ref)}/members/${encodeURIComponent(adminId)}`,
+    ),
+  /** Invite several emails at once. Workspace Admins may only use ``bot_admin``. */
+  inviteToWorkspace: (
+    ref: string,
+    payload: { emails: string[]; role: InviteRole; bots?: { bot: string; role?: GrantableRole }[] },
+  ) =>
+    request<{ results: InviteResult[] }>(
+      "POST",
+      `/workspaces/${encodeURIComponent(ref)}/invites`,
+      payload,
+    ),
+  revokeWorkspaceInvite: (ref: string, inviteId: string) =>
+    request<void>(
+      "DELETE",
+      `/workspaces/${encodeURIComponent(ref)}/invites/${encodeURIComponent(inviteId)}`,
+    ),
+  resendWorkspaceInvite: (ref: string, inviteId: string) =>
+    request<InviteResult>(
+      "POST",
+      `/workspaces/${encodeURIComponent(ref)}/invites/${encodeURIComponent(inviteId)}/resend`,
+    ),
+
+  // Single-bot invite (Bot Admin of one bot). Workspace Admin or superadmin.
   createSpaceInvite: (payload: { email: string; bot_slug: string; role: string }) =>
     request<SpaceInviteCreated>("POST", "/admins/invites", payload),
   listMyInvites: () => request<MyInvite[]>("GET", "/admins/invites/mine"),
@@ -1262,7 +1394,7 @@ export const api = {
       { auth: false },
     ),
   acceptInvite: (token: string) =>
-    request<{ token: string; status: string; bot_slug: string | null }>(
+    request<{ token: string; status: string; bot_slug: string | null; workspace_slug?: string | null }>(
       "POST",
       `/admins/invites/${encodeURIComponent(token)}/accept`,
     ),
@@ -1271,13 +1403,14 @@ export const api = {
       "POST",
       `/admins/invites/${encodeURIComponent(token)}/reject`,
     ),
-  revokeInvite: (token: string) =>
+  /** Revoke by invite id (senders never see tokens). */
+  revokeInvite: (inviteId: string) =>
     request<void>(
       "DELETE",
-      `/admins/invites/${encodeURIComponent(token)}`,
+      `/admins/invites/${encodeURIComponent(inviteId)}`,
     ),
   listInvitesForBot: (slug: string) =>
-    request<MyInvite[]>(
+    request<OutgoingInvite[]>(
       "GET",
       `/admins/invites/for-bot/${encodeURIComponent(slug)}`,
     ),
@@ -1300,29 +1433,16 @@ export const api = {
       { assignments },
     ),
 
-  // Atomic owner transfer.
-  transferBotOwnership: (
-    slug: string,
-    payload: {
-      bot_slug: string;
-      new_owner_admin_id: string;
-      leaving_owner_new_role?: "admin" | "viewer" | null;
-    },
-  ) =>
-    request<{
-      bot_slug: string;
-      new_owner_admin_id: string;
-      previous_owner_admin_id: string | null;
-      previous_owner_new_role: string | null;
-    }>("POST", `/bots/${encodeURIComponent(slug)}/transfer-ownership`, payload),
-
   // Workspace defaults + templates + bulk actions (§6).
   getWorkspaceSettings: () =>
     request<WorkspaceSettingsResponse>("GET", "/workspace/settings"),
   putWorkspaceSettings: (settings: Record<string, unknown>) =>
     request<WorkspaceSettingsResponse>("PUT", "/workspace/settings", { settings }),
-  listWorkspaceTemplates: () =>
-    request<WorkspaceTemplate[]>("GET", "/workspace/templates"),
+  listWorkspaceTemplates: (workspaceId?: string | null) =>
+    request<WorkspaceTemplate[]>(
+      "GET",
+      `/workspace/templates${qs({ workspace_id: workspaceId ?? undefined })}`,
+    ),
   getWorkspaceTemplate: (id: string) =>
     request<WorkspaceTemplateDetail>(
       "GET",
@@ -1333,6 +1453,7 @@ export const api = {
     description?: string;
     source_bot_slug?: string;
     config_json?: Record<string, unknown>;
+    workspace_id?: string;
   }) =>
     request<WorkspaceTemplateDetail>(
       "POST",
@@ -1344,10 +1465,10 @@ export const api = {
       "DELETE",
       `/workspace/templates/${encodeURIComponent(id)}`,
     ),
-  listWorkspaceCrawlJobs: (opts?: { limit?: number; offset?: number }) =>
+  listWorkspaceCrawlJobs: (opts?: { limit?: number; offset?: number; workspaceId?: string | null }) =>
     request<WorkspaceCrawlJobsResponse>(
       "GET",
-      `/crawl-jobs${qs({ limit: opts?.limit, offset: opts?.offset })}`,
+      `/crawl-jobs${qs({ limit: opts?.limit, offset: opts?.offset, workspace_id: opts?.workspaceId ?? undefined })}`,
     ),
   bulkBotAction: (payload: {
     action: "pause" | "unpause" | "delete" | "tag-add" | "tag-remove";
@@ -1361,20 +1482,26 @@ export const api = {
     ),
 
   // Bot CRUD
-  listBots: () => request<Bot[]>("GET", "/bots"),
+  /** Bots the admin can open; pass a workspace to scope to it. */
+  listBots: (workspaceId?: string | null) =>
+    request<Bot[]>("GET", `/bots${qs({ workspace_id: workspaceId ?? undefined })}`),
   /**
    * Aggregate-per-bot row used by the workspace overview table. Replaces
    * the prior N+1 over `/dashboard/stats`. Backend caches for 60s per admin.
    */
-  listBotsSummary: () => request<BotSummary[]>("GET", "/bots/summary"),
+  listBotsSummary: (workspaceId?: string | null) =>
+    request<BotSummary[]>("GET", `/bots/summary${qs({ workspace_id: workspaceId ?? undefined })}`),
   /**
    * Per-bot validation counts for the workspace overview health icon.
    * Replaces the N+1 client-side `getBotConfig` + `validateConfig` loop
    * the page used to do for every row. Cached server-side by
    * (bot_id, config_version) — implicitly invalidated on save.
    */
-  listBotsValidationSummary: () =>
-    request<BotValidationCounts[]>("GET", "/bots/validation-summary"),
+  listBotsValidationSummary: (workspaceId?: string | null) =>
+    request<BotValidationCounts[]>(
+      "GET",
+      `/bots/validation-summary${qs({ workspace_id: workspaceId ?? undefined })}`,
+    ),
   /**
    * Validate an in-progress config blob without saving. Used by the
    * editor's preview path so the issue list matches what publish / save
@@ -1400,6 +1527,8 @@ export const api = {
     name: string;
     template_id?: string;
     source_bot_id?: string;
+    /** Workspace id or slug; the server falls back to Default. */
+    workspace_id?: string;
   }) => request<Bot>("POST", "/bots", payload),
   checkBotSlugAvailable: (slug: string) =>
     request<{ slug: string; available: boolean; reason?: "invalid" | "taken" }>(
@@ -1434,9 +1563,9 @@ export const api = {
   // Membership
   listBotAdmins: (slug: string) =>
     request<Membership[]>("GET", `/bots/${encodeURIComponent(slug)}/admins`),
-  grantMembership: (slug: string, payload: { admin_id: string; role: Role }) =>
+  grantMembership: (slug: string, payload: { admin_id: string; role: GrantableRole }) =>
     request<Membership>("POST", `/bots/${encodeURIComponent(slug)}/admins`, payload),
-  updateMembershipRole: (slug: string, adminId: string, payload: { role: Role }) =>
+  updateMembershipRole: (slug: string, adminId: string, payload: { role: GrantableRole }) =>
     request<Membership>(
       "PATCH",
       `/bots/${encodeURIComponent(slug)}/admins/${encodeURIComponent(adminId)}`,
